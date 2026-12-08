@@ -34,6 +34,11 @@ export default function MonitorInfo(props) {
         return () => { }
     }, [monitor.gammaBrightness])
 
+    useEffect(() => {
+        if (monitor.sdrLevel >= 0) setSDR(monitor.sdrLevel)
+        return () => { }
+    }, [monitor.sdrLevel])
+
     if (props.debug === true) {
         extraHTML.push(
             <div key="debug">
@@ -126,7 +131,7 @@ export default function MonitorInfo(props) {
                 <br />{T.t("SETTINGS_MONITORS_DETAILS_BRIGHTNESS")}: <b>{(monitor.type == "none" ? T.t("GENERIC_NOT_SUPPORTED") : displayLevel(monitor.brightness))}</b>
                 <br />{T.t("SETTINGS_MONITORS_DETAILS_MAX_BRIGHTNESS")}: <b>{(monitor.type !== "ddcci" && monitor.type !== "software" && monitor.type !== "studio-display" ? T.t("GENERIC_NOT_SUPPORTED") : monitor.brightnessMax)}</b>
                 <br />{T.t("SETTINGS_MONITORS_DETAILS_BRIGHTNESS_NORMALIZATION")}: <b>{(monitor.type == "none" ? T.t("GENERIC_NOT_SUPPORTED") : monitor.min + " - " + monitor.max)}</b>
-                <br />{T.t("SETTINGS_MONITORS_DETAILS_HDR")}: <b>{(monitor.hdr == "active" ? T.t("GENERIC_ACTIVE") : monitor.hdr == "supported" ? T.t("GENERIC_SUPPORTED") : T.t("GENERIC_UNSUPPORTED"))}</b>
+                <br />{T.t("SETTINGS_MONITORS_DETAILS_HDR")}: <b>{getHDRSummary(monitor, T)}</b>
             </p>
             {extraHTML}
         </div>
@@ -175,6 +180,15 @@ function getGammaLevel(monitor) {
 
     // Ramps are only read while a gamma feature is switched on
     return (gammaFeaturesActive() ? "Read failed" : "Not read")
+}
+
+function getHDRSummary(monitor, T) {
+    const base = (monitor.hdr == "active" ? T.t("GENERIC_ACTIVE") : monitor.hdr == "supported" ? T.t("GENERIC_SUPPORTED") : T.t("GENERIC_UNSUPPORTED"))
+    if (monitor.hdr !== "active") return base
+    const details = []
+    if (monitor.hdrMaxLuminance > 0) details.push(`${Math.round(monitor.hdrMaxLuminance)} nits peak`)
+    if (monitor.sdrNits > 0) details.push(`${Math.round(monitor.sdrNits)} nits current`)
+    return details.length > 0 ? `${base} (${details.join(" · ")})` : base
 }
 
 function getDebugMonitorType(type) {

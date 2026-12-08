@@ -5,6 +5,17 @@ console.log("Monitors.js starting. If you see this again, something bad happened
 const w32disp = require("win32-displayconfig");
 const wmibridge = require("wmi-bridge");
 const hdr = require("windows-hdr");
+const {
+    XDR_MIN_NITS,
+    XDR_SDR_MAX_NITS,
+    XDR_SAFE_DOWN_SLEW_NITS_PER_SEC,
+    XDR_UP_SLEW_NITS_PER_SEC,
+    XDR_SLEW_TICK_MS,
+    getXdrMaxNitsForMonitor,
+    isXdrEnabledForMonitor,
+    sdrLevelToNits,
+    nitsToSdrLevel
+} = require("./xdr-utils");
 const { exec } = require('child_process');
 require("os").setPriority(0, require("os").constants.priority.PRIORITY_BELOW_NORMAL)
 
@@ -13,6 +24,7 @@ let lastRefresh = {}
 let lastWin32 = {}
 let lastWMI = {}
 let lastHDR = {}
+const xdrStateById = new Map()
 let softwareBrightnessAPI
 let softwareBrightnessUnavailable = false
 const SOFTWARE_BRIGHTNESS_MIN = 20
@@ -219,8 +231,16 @@ async function handleMonitorMessage(data) {
             })
         } else if (data.type === "brightness") {
             setBrightness(data.brightness, data.id)
-        }  else if (data.type === "sdr") {
+        } else if (data.type === "sdr") {
             setSDRBrightness(data.brightness, data.id)
+        } else if (data.type === "resetXdrSafe") {
+            await resetAllXdrBoostSafe()
+            process.send({
+                type: "xdrResetDone",
+                requestId: data.requestId
+            })
+        } else if (data.type === "clearXdrState") {
+            clearAllXdrState()
         } else if (data.type === "gamma") {
             setGammaBrightness(data.brightness, data.id)
         } else if (data.type === "settings") {
@@ -230,6 +250,7 @@ async function handleMonitorMessage(data) {
             invalidateFeatureSnapshots(changedMonitors)
 
             if (hadSoftwareBrightness && !settings?.useSoftwareBrightnessFallback) restoreSoftwareBrightness();
+            reconcileXdrBoostForSettings()
 
             // Overrides
             applyMethodOverride("disableAppleStudio", value => appleStudioUnavailable = value)
@@ -740,7 +761,11 @@ async function readKnownBrightness({ readDDC = true, includeFeatures = false } =
             brightnessMax: monitor.brightnessMax,
             gammaBrightness: monitor.gammaBrightness,
             sdrLevel: monitor.sdrLevel,
-            hdr: monitor.hdr
+            sdrNits: monitor.sdrNits,
+            hdr: monitor.hdr,
+            hdrMaxLuminance: monitor.hdrMaxLuminance,
+            hdrMaxFullFrameLuminance: monitor.hdrMaxFullFrameLuminance,
+            xdrBoostSupported: monitor.xdrBoostSupported
         }
         if (monitorsWithFeatures.has(monitor.id) && monitor.features) {
             result[monitor.id].features = monitor.features
@@ -1200,22 +1225,58 @@ getHDRDisplays = async (monitors) => {
         lastHDR = displays
         for(const display of displays) {
             const hwid = display.path.split("#")
+            const key = hwid[2]
+            const hdrState = (display.hdrActive ? "active" : display.hdrEnabled ? "supported" : "unsupported")
+            const xdrBoostSupported = (typeof display.xdrBoostSupported === "boolean"
+                ? display.xdrBoostSupported
+                : (typeof hdr.isXDRBoostSupported === "function" ? hdr.isXDRBoostSupported() : false))
+
+            const existingXdr = xdrStateById.get(display.path)
+            let effectiveNits = display.nits
+
+            if (hdrState === "active" && existingXdr) {
+                // DwmpSDRToHDRBoost does not change GET_SDR_WHITE_LEVEL, which stays at 480 nits
+                // while boosted. Keep our tracked XDR level unless the user changed Windows' own
+                // SDR slider below 480 nits externally.
+                if (display.nits >= XDR_SDR_MAX_NITS && (existingXdr.targetNits > XDR_SDR_MAX_NITS || existingXdr.currentNits > XDR_SDR_MAX_NITS)) {
+                    effectiveNits = Math.round(existingXdr.targetNits)
+                } else if (!existingXdr.isSlewing && display.nits < XDR_SDR_MAX_NITS) {
+                    existingXdr.currentNits = display.nits
+                    existingXdr.targetNits = display.nits
+                    existingXdr.osSdrNits = display.nits
+                }
+            } else if (hdrState !== "active" && existingXdr) {
+                stopXdrSlew(existingXdr)
+                xdrStateById.delete(display.path)
+            }
+
+            const probeMonitor = {
+                key,
+                hdr: hdrState,
+                xdrBoostSupported
+            }
+            const xdrEnabled = isXdrEnabledForMonitor(probeMonitor, settings)
+            const xdrMaxNits = getXdrMaxNitsForMonitor(probeMonitor, settings)
 
             const newDisplay = {
-                key: hwid[2],
+                key,
                 id: display.path,
                 hwid,
-                sdrNits: display.nits,
-                sdrLevel: parseInt((display.nits - 80) / 4),
-                hdr: (display.hdrActive ? "active" : display.hdrEnabled ? "supported" : "unsupported")
+                sdrNits: effectiveNits,
+                sdrLevel: nitsToSdrLevel(effectiveNits, xdrEnabled, xdrMaxNits),
+                hdr: hdrState,
+                hdrMinLuminance: Number.isFinite(display.minLuminance) ? display.minLuminance : 0,
+                hdrMaxLuminance: Number.isFinite(display.maxLuminance) ? Math.round(display.maxLuminance) : 0,
+                hdrMaxFullFrameLuminance: Number.isFinite(display.maxFullFrameLuminance) ? Math.round(display.maxFullFrameLuminance) : 0,
+                xdrBoostSupported
             }
 
             if(display.name) {
                 newDisplay.name = display.name
             }
 
-            updateDisplay(monitors, hwid[2], newDisplay);
-            displays[hwid[2]] = display
+            updateDisplay(monitors, key, newDisplay);
+            displays[key] = display
         }
     } catch(e) {
         console.log("\x1b[41m" + "getHDRDisplays(): failed to access displays" + "\x1b[0m", e)
@@ -1743,11 +1804,191 @@ updateDisplay = (monitors, hwid2, info = {}) => {
     return true
 }
 
+function stopXdrSlew(state) {
+    if (!state) return
+    if (state.timer) {
+        clearInterval(state.timer)
+        state.timer = null
+    }
+    state.isSlewing = false
+    if (state.drainResolvers && state.drainResolvers.length > 0) {
+        const resolvers = state.drainResolvers.splice(0, state.drainResolvers.length)
+        for (const resolve of resolvers) resolve()
+    }
+}
+
+function clearAllXdrState() {
+    for (const state of xdrStateById.values()) {
+        stopXdrSlew(state)
+    }
+    xdrStateById.clear()
+}
+
+function findMonitorById(id) {
+    if (!monitors || !id) return null
+    return Object.values(monitors).find(mon => mon.id === id || mon.id?.indexOf(id) >= 0) || null
+}
+
+function getOrCreateXdrState(id, monitor) {
+    let state = xdrStateById.get(id)
+    if (!state) {
+        const initialNits = Number.isFinite(monitor?.sdrNits) ? monitor.sdrNits : XDR_SDR_MAX_NITS
+        state = {
+            currentNits: initialNits,
+            targetNits: initialNits,
+            osSdrNits: Math.min(XDR_SDR_MAX_NITS, initialNits),
+            timer: null,
+            lastTickMs: 0,
+            isSlewing: false,
+            drainResolvers: []
+        }
+        xdrStateById.set(id, state)
+    }
+    return state
+}
+
+function syncMonitorXdrFields(id, currentNits) {
+    const monitor = findMonitorById(id)
+    if (!monitor) return
+    monitor.sdrNits = Math.round(currentNits)
+}
+
+function stepXdrSlew(id) {
+    const state = xdrStateById.get(id)
+    if (!state) return
+
+    const now = Date.now()
+    const dtSec = Math.min(0.1, Math.max(0.005, (now - (state.lastTickMs || now)) / 1000))
+    state.lastTickMs = now
+
+    const delta = state.targetNits - state.currentNits
+    let nextNits = state.targetNits
+
+    if (delta > 0.5) {
+        // Ascending toward higher nits
+        const maxUpStep = XDR_UP_SLEW_NITS_PER_SEC * dtSec
+        nextNits = Math.min(state.targetNits, state.currentNits + maxUpStep)
+
+        if (nextNits > XDR_SDR_MAX_NITS && state.osSdrNits < XDR_SDR_MAX_NITS) {
+            hdr.setSDRBrightness(id, XDR_SDR_MAX_NITS)
+            state.osSdrNits = XDR_SDR_MAX_NITS
+        }
+    } else if (delta < -0.5) {
+        // Descending: strictly rate-limit downward transitions above 480 nits
+        // to prevent Pro Display XDR TCON/USB surprise-removal transients.
+        const maxDownStep = XDR_SAFE_DOWN_SLEW_NITS_PER_SEC * dtSec
+        nextNits = Math.max(state.targetNits, state.currentNits - maxDownStep)
+    }
+
+    const done = Math.abs(state.targetNits - nextNits) < 0.5
+    if (done) nextNits = state.targetNits
+
+    try {
+        if (nextNits > XDR_SDR_MAX_NITS) {
+            if (typeof hdr.setSDRBoost === "function") {
+                hdr.setSDRBoost(id, nextNits)
+            }
+        } else if (!done) {
+            // Smoothly glide through the 480-nit boundary before committing official SDR white level
+            if (typeof hdr.setSDRBoost === "function") {
+                hdr.setSDRBoost(id, Math.max(XDR_MIN_NITS, nextNits))
+            } else {
+                hdr.setSDRBrightness(id, Math.round(Math.max(XDR_MIN_NITS, nextNits)))
+            }
+        } else {
+            const finalSdrNits = Math.round(Math.max(XDR_MIN_NITS, Math.min(XDR_SDR_MAX_NITS, nextNits)))
+            hdr.setSDRBrightness(id, finalSdrNits)
+            state.osSdrNits = finalSdrNits
+        }
+    } catch (e) {
+        console.log(`XDR slew tick failed for [${id}]`, e)
+        stopXdrSlew(state)
+        return
+    }
+
+    state.currentNits = nextNits
+    syncMonitorXdrFields(id, nextNits)
+
+    if (done) {
+        stopXdrSlew(state)
+    }
+}
+
+function setXdrTargetNits(id, targetNits, monitor) {
+    const clampedTarget = Math.max(XDR_MIN_NITS, targetNits)
+    const state = getOrCreateXdrState(id, monitor)
+
+    // Pure standard SDR path (neither currently boosted nor targeting > 480 nits)
+    if (state.currentNits <= XDR_SDR_MAX_NITS && clampedTarget <= XDR_SDR_MAX_NITS && !state.isSlewing) {
+        const rounded = Math.round(clampedTarget)
+        const ok = hdr.setSDRBrightness(id, rounded)
+        state.currentNits = rounded
+        state.targetNits = rounded
+        state.osSdrNits = rounded
+        syncMonitorXdrFields(id, rounded)
+        return ok
+    }
+
+    // If DwmpSDRToHDRBoost is unavailable, fall back safely to standard 80..480 SDR
+    if (typeof hdr.setSDRBoost !== "function") {
+        const capped = Math.round(Math.min(XDR_SDR_MAX_NITS, clampedTarget))
+        const ok = hdr.setSDRBrightness(id, capped)
+        state.currentNits = capped
+        state.targetNits = capped
+        state.osSdrNits = capped
+        syncMonitorXdrFields(id, capped)
+        return ok
+    }
+
+    state.targetNits = clampedTarget
+    if (!state.isSlewing) {
+        state.isSlewing = true
+        state.lastTickMs = Date.now()
+        // Advance immediately on first tick so small hotkey nudges feel responsive
+        stepXdrSlew(id)
+        if (state.isSlewing) {
+            state.timer = setInterval(() => stepXdrSlew(id), XDR_SLEW_TICK_MS)
+        }
+    }
+    return true
+}
+
+function reconcileXdrBoostForSettings() {
+    for (const [id, state] of xdrStateById.entries()) {
+        if (state.currentNits <= XDR_SDR_MAX_NITS && state.targetNits <= XDR_SDR_MAX_NITS) continue
+        const monitor = findMonitorById(id)
+        const xdrEnabled = isXdrEnabledForMonitor(monitor, settings)
+        const maxAllowed = xdrEnabled ? getXdrMaxNitsForMonitor(monitor, settings) : XDR_SDR_MAX_NITS
+        if (state.targetNits > maxAllowed || state.currentNits > maxAllowed) {
+            setXdrTargetNits(id, maxAllowed, monitor)
+        }
+    }
+}
+
+function resetAllXdrBoostSafe() {
+    const pending = []
+    for (const [id, state] of xdrStateById.entries()) {
+        if (state.currentNits > XDR_SDR_MAX_NITS || state.targetNits > XDR_SDR_MAX_NITS) {
+            const monitor = findMonitorById(id)
+            setXdrTargetNits(id, XDR_SDR_MAX_NITS, monitor)
+            if (state.isSlewing) {
+                pending.push(new Promise(resolve => state.drainResolvers.push(resolve)))
+            }
+        }
+    }
+    if (pending.length === 0) return Promise.resolve()
+    return Promise.all(pending)
+}
+
 function setSDRBrightness(brightness, id) {
     if(settings.disableHDR) return false;
     try {
-        console.log("sdr", brightness, id)
-        return hdr.setSDRBrightness(id, (brightness * 0.01 * 400) + 80)
+        const monitor = findMonitorById(id)
+        const xdrEnabled = isXdrEnabledForMonitor(monitor, settings)
+        const xdrMaxNits = getXdrMaxNitsForMonitor(monitor, settings)
+        const targetNits = sdrLevelToNits(brightness, xdrEnabled, xdrMaxNits)
+        console.log("sdr", brightness, id, xdrEnabled ? `(${Math.round(targetNits)} nits XDR)` : `(${Math.round(targetNits)} nits)`)
+        return setXdrTargetNits(id, targetNits, monitor)
     } catch(e) {
         console.log(`Couldn't update SDR brightness! [${id}]`, e);
         return false

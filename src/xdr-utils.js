@@ -1,0 +1,97 @@
+"use strict";
+
+// Shared XDR Brightness constants and slider <-> nits conversion helpers.
+// Used by Monitors.js (worker), electron.js (main), and React components (UI).
+
+const XDR_MIN_NITS = 80
+const XDR_SDR_MAX_NITS = 480
+const XDR_CONFIG_MIN_NITS = 520
+const XDR_CONFIG_MAX_NITS = 1000
+const XDR_DEFAULT_MAX_NITS = 1000
+
+// Piecewise linear slider mapping when XDR Brightness is enabled:
+//   0% .. 60%  ->  80 .. 480 nits (standard Windows HDR SDR range)
+//  60% .. 100% -> 480 .. maxNits  (XDR Boost range via DwmpSDRToHDRBoost)
+const XDR_SDR_BREAKPOINT_PERCENT = 60
+
+// Empirically verified on Apple Pro Display XDR (Windows 11, Light & Dark Mode):
+//   - Fast drops >= -233 nits/s trigger a Pro Display XDR TCON/USB surprise removal (~450ms post-drop).
+//   - Linear drops up to -150 nits/s passed 7/7 trials (including 60s 1000-nit soaks in Light & Dark Mode).
+//   - -100 nits/s provides a wide safety margin while keeping small adjustments snappy (~0.5s for -50 nits).
+const XDR_SAFE_DOWN_SLEW_NITS_PER_SEC = 100
+const XDR_UP_SLEW_NITS_PER_SEC = 400
+const XDR_SLEW_TICK_MS = 33
+
+function clampXdrMaxNits(value) {
+    const parsed = Number(value)
+    if (!Number.isFinite(parsed)) return XDR_DEFAULT_MAX_NITS
+    return Math.min(XDR_CONFIG_MAX_NITS, Math.max(XDR_CONFIG_MIN_NITS, Math.round(parsed)))
+}
+
+function getXdrMaxNitsForMonitor(monitor, settings) {
+    const configured = settings?.xdrBrightnessMaxNits?.[monitor?.key]
+    if (configured !== undefined && configured !== null && configured !== "") {
+        return clampXdrMaxNits(configured)
+    }
+    return XDR_DEFAULT_MAX_NITS
+}
+
+function isXdrEnabledForMonitor(monitor, settings) {
+    if (!monitor || !settings) return false
+    if (settings.disableHDR) return false
+    if (!settings.xdrBrightnessDisplays?.[monitor.key]) return false
+    if (monitor.hdr !== "active") return false
+    if (monitor.xdrBoostSupported === false) return false
+    return true
+}
+
+function sdrLevelToNits(level, xdrEnabled = false, maxNits = XDR_DEFAULT_MAX_NITS) {
+    const clampedLevel = Math.min(100, Math.max(0, Number(level) || 0))
+    if (!xdrEnabled) {
+        return XDR_MIN_NITS + (clampedLevel * 0.01 * (XDR_SDR_MAX_NITS - XDR_MIN_NITS))
+    }
+
+    const effectiveMax = clampXdrMaxNits(maxNits)
+    if (clampedLevel <= XDR_SDR_BREAKPOINT_PERCENT) {
+        return XDR_MIN_NITS + (clampedLevel / XDR_SDR_BREAKPOINT_PERCENT) * (XDR_SDR_MAX_NITS - XDR_MIN_NITS)
+    }
+
+    const xdrFraction = (clampedLevel - XDR_SDR_BREAKPOINT_PERCENT) / (100 - XDR_SDR_BREAKPOINT_PERCENT)
+    return XDR_SDR_MAX_NITS + xdrFraction * (effectiveMax - XDR_SDR_MAX_NITS)
+}
+
+function nitsToSdrLevel(nits, xdrEnabled = false, maxNits = XDR_DEFAULT_MAX_NITS) {
+    const parsed = Number(nits)
+    if (!Number.isFinite(parsed)) return 0
+
+    if (!xdrEnabled) {
+        const clamped = Math.min(XDR_SDR_MAX_NITS, Math.max(XDR_MIN_NITS, parsed))
+        return Math.round(((clamped - XDR_MIN_NITS) / (XDR_SDR_MAX_NITS - XDR_MIN_NITS)) * 100)
+    }
+
+    const effectiveMax = clampXdrMaxNits(maxNits)
+    const clamped = Math.min(effectiveMax, Math.max(XDR_MIN_NITS, parsed))
+    if (clamped <= XDR_SDR_MAX_NITS) {
+        return Math.round(((clamped - XDR_MIN_NITS) / (XDR_SDR_MAX_NITS - XDR_MIN_NITS)) * XDR_SDR_BREAKPOINT_PERCENT)
+    }
+
+    const xdrFraction = (clamped - XDR_SDR_MAX_NITS) / (effectiveMax - XDR_SDR_MAX_NITS)
+    return Math.round(XDR_SDR_BREAKPOINT_PERCENT + xdrFraction * (100 - XDR_SDR_BREAKPOINT_PERCENT))
+}
+
+module.exports = {
+    XDR_MIN_NITS,
+    XDR_SDR_MAX_NITS,
+    XDR_CONFIG_MIN_NITS,
+    XDR_CONFIG_MAX_NITS,
+    XDR_DEFAULT_MAX_NITS,
+    XDR_SDR_BREAKPOINT_PERCENT,
+    XDR_SAFE_DOWN_SLEW_NITS_PER_SEC,
+    XDR_UP_SLEW_NITS_PER_SEC,
+    XDR_SLEW_TICK_MS,
+    clampXdrMaxNits,
+    getXdrMaxNitsForMonitor,
+    isXdrEnabledForMonitor,
+    sdrLevelToNits,
+    nitsToSdrLevel
+}
