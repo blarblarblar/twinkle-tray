@@ -177,10 +177,10 @@ When **Windows HDR** is active, the Pro Display XDR ignores USB HID brightness c
 3. **Piecewise Slider Scale:**
    - **`0% – 60%`** → **`80 – 480 nits`** (standard Windows HDR SDR range, synced with Windows Settings).
    - **`60% – 100%`** → **`480 – 1,000 nits`** (**XDR Boost zone**, marked with a notch at `60%`, an amber/gold XDR highlight, and a live nit badge).
-4. **Automatic Bidirectional Slew-Rate Protection (`+150 nits/s` up, `-100 nits/s` down):**
-   - Above `480 nits`, Twinkle Tray uses `dwmapi.dll` ordinal `#171` (`DwmpSDRToHDRBoost`) with a continuous 30 Hz target-tracking slew-rate limiter that caps upward ramps at **`+150 nits/s`** and downward ramps at **`-100 nits/s`**.
-   - Small hotkey/knob adjustments (`±50 nits`) remain smooth and responsive (~0.3–0.5 seconds), while rapidly spinning a keyboard rotary knob or slamming the slider between `480` and `1,000 nits` (or quitting Twinkle Tray / locking the screen) glides smoothly without shocking the display controller.
-   - Redundant USB HID brightness writes are automatically suppressed while Windows HDR is active (when the Pro Display XDR ignores USB HID brightness anyway), preventing USB HID bus contention during rapid hotkey/knob adjustments.
+4. **Automatic Bidirectional Slew-Rate & USB Contention Protection (`+150 nits/s` up, `-100 nits/s` down above `480 nits`):**
+   - Above `480 nits`, Twinkle Tray uses `dwmapi.dll` ordinal `#171` (`DwmpSDRToHDRBoost`) with a continuous 30 Hz target-tracking slew-rate limiter that caps upward ramps at **`+150 nits/s`** and downward ramps at **`-100 nits/s`**, plus a `180 ms` direction-reversal damper so rapidly scrubbing a slider back and forth cannot oscillate the backlight power rail.
+   - Standard `80–480 nit` SDR transitions remain instant (so dropping from `95% → 5%` glides safely from `935 → 480 nits` in ~4.5s and then steps straight to `113 nits`).
+   - Redundant USB HID brightness writes/reads are suppressed while Windows HDR is active, and Apple Ambient Light Sensor USB HID polling automatically pauses during XDR transitions (plus a `2.5s` settle window) so USB control transfers never collide with high-power backlight ramps.
 
 #### Why Downward Slew-Rate Protection Is Required (Empirical Root-Cause Findings)
 Tested directly on **Apple Pro Display XDR (`APPAE2D`, USB `VID_05AC&PID_9243`, WinUSB / `libwdi`)**, **Windows 11 26H2**, **NVIDIA RTX 4090**, connected via **Belkin Charge and Sync Cable (CAZ001, DisplayPort + USB-A → USB-C)**:

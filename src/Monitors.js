@@ -11,6 +11,8 @@ const {
     XDR_SAFE_DOWN_SLEW_NITS_PER_SEC,
     XDR_UP_SLEW_NITS_PER_SEC,
     XDR_SLEW_TICK_MS,
+    XDR_REVERSAL_HOLD_MS,
+    XDR_USB_SETTLE_MS,
     getXdrMaxNitsForMonitor,
     isXdrEnabledForMonitor,
     sdrLevelToNits,
@@ -24,6 +26,7 @@ let lastRefresh = {}
 let lastWin32 = {}
 let lastWMI = {}
 let lastHDR = {}
+let lastAppleAlsSensors = []
 const xdrStateById = new Map()
 let softwareBrightnessAPI
 let softwareBrightnessUnavailable = false
@@ -214,7 +217,13 @@ async function handleMonitorMessage(data) {
                 requestId: data.requestId
             })
         } else if (data.type === "readAppleAmbientLight") {
-            const sensors = await readAppleAmbientLightSensors()
+            let sensors = lastAppleAlsSensors
+            if (!isAnyXdrTransitionActive()) {
+                sensors = await readAppleAmbientLightSensors()
+                if (Array.isArray(sensors) && sensors.length > 0) {
+                    lastAppleAlsSensors = sensors
+                }
+            }
             process.send({
                 type: 'appleAmbientLight',
                 sensors,
@@ -722,10 +731,12 @@ async function readKnownBrightness({ readDDC = true, includeFeatures = false } =
         }
     }
 
-    if (!appleStudioUnavailable) {
+    if (!appleStudioUnavailable && !isAnyXdrTransitionActive()) {
         for (const monitorKey in monitors) {
             const monitor = monitors[monitorKey]
             if (monitor.type !== "studio-display") continue
+            // Windows HDR ignores USB HID brightness; avoid unnecessary USB traffic on PID 0x9243
+            if (monitor.hdr === "active") continue
             try {
                 const display = monitorsAppleStudio[monitorKey]
                 if (!display) throw new Error("Studio Display is not in the known display cache.")
@@ -753,7 +764,7 @@ async function readKnownBrightness({ readDDC = true, includeFeatures = false } =
 
     for (const hwid2 in monitors) {
         const monitor = monitors[hwid2]
-        if (!monitor?.id || (monitor.type === "none" && !settings?.gammaAsMainSliderDisplays?.[hwid2])) continue
+        if (!monitor?.id || (monitor.type === "none" && !settings?.gammaAsMainSliderDisplays?.[hwid2] && monitor.hdr !== "active")) continue
         if (unreadableMonitorIds.has(monitor.id)) continue
         result[monitor.id] = {
             brightness: monitor.brightness,
@@ -1865,6 +1876,16 @@ function findMonitorById(id) {
     return Object.values(monitors).find(mon => mon.id === id || mon.id?.indexOf(id) >= 0) || null
 }
 
+function isAnyXdrTransitionActive(now = Date.now()) {
+    for (const state of xdrStateById.values()) {
+        if (state.isSlewing) return true
+        if (state.lastXdrActivityMs > 0 && (now - state.lastXdrActivityMs) < XDR_USB_SETTLE_MS) {
+            return true
+        }
+    }
+    return false
+}
+
 function getOrCreateXdrState(id, monitor) {
     let state = xdrStateById.get(id)
     if (!state) {
@@ -1876,6 +1897,9 @@ function getOrCreateXdrState(id, monitor) {
             timer: null,
             lastTickMs: 0,
             isSlewing: false,
+            lastDirection: 0,
+            reversalHoldUntilMs: 0,
+            lastXdrActivityMs: 0,
             drainResolvers: []
         }
         xdrStateById.set(id, state)
@@ -1897,39 +1921,54 @@ function stepXdrSlew(id) {
     const dtSec = Math.min(0.1, Math.max(0.005, (now - (state.lastTickMs || now)) / 1000))
     state.lastTickMs = now
 
+    // Hold steady briefly if user rapidly reversed direction above 480 nits
+    if (state.reversalHoldUntilMs > now && state.currentNits > XDR_SDR_MAX_NITS) {
+        state.lastXdrActivityMs = now
+        return
+    }
+
     const delta = state.targetNits - state.currentNits
     let nextNits = state.targetNits
 
     if (delta > 0.5) {
-        // Ascending toward higher nits
-        const maxUpStep = XDR_UP_SLEW_NITS_PER_SEC * dtSec
-        nextNits = Math.min(state.targetNits, state.currentNits + maxUpStep)
-
-        if (nextNits > XDR_SDR_MAX_NITS && state.osSdrNits < XDR_SDR_MAX_NITS) {
-            hdr.setSDRBrightness(id, XDR_SDR_MAX_NITS)
-            state.osSdrNits = XDR_SDR_MAX_NITS
+        state.lastDirection = 1
+        if (state.currentNits < XDR_SDR_MAX_NITS) {
+            // Standard 80..480 nit SDR range doesn't require slow slewing; jump to 480 first,
+            // then smoothly slew above 480 nits at +150 nits/s on subsequent ticks.
+            nextNits = Math.min(XDR_SDR_MAX_NITS, state.targetNits)
+        } else {
+            const maxUpStep = XDR_UP_SLEW_NITS_PER_SEC * dtSec
+            nextNits = Math.min(state.targetNits, state.currentNits + maxUpStep)
+            if (state.osSdrNits < XDR_SDR_MAX_NITS) {
+                hdr.setSDRBrightness(id, XDR_SDR_MAX_NITS)
+                state.osSdrNits = XDR_SDR_MAX_NITS
+            }
         }
     } else if (delta < -0.5) {
-        // Descending: strictly rate-limit downward transitions above 480 nits
-        // to prevent Pro Display XDR TCON/USB surprise-removal transients.
-        const maxDownStep = XDR_SAFE_DOWN_SLEW_NITS_PER_SEC * dtSec
-        nextNits = Math.max(state.targetNits, state.currentNits - maxDownStep)
+        state.lastDirection = -1
+        if (state.currentNits > XDR_SDR_MAX_NITS) {
+            // Strictly rate-limit downward transitions above 480 nits (-100 nits/s)
+            // to prevent Pro Display XDR TCON/USB surprise-removal transients.
+            const maxDownStep = XDR_SAFE_DOWN_SLEW_NITS_PER_SEC * dtSec
+            nextNits = Math.max(XDR_SDR_MAX_NITS, state.targetNits, state.currentNits - maxDownStep)
+        } else {
+            // Already safely at or below 480 nits: commit standard SDR target directly.
+            nextNits = Math.max(XDR_MIN_NITS, state.targetNits)
+        }
     }
 
     const done = Math.abs(state.targetNits - nextNits) < 0.5
     if (done) nextNits = state.targetNits
 
+    const touchingXdrZone = state.currentNits > XDR_SDR_MAX_NITS || nextNits > XDR_SDR_MAX_NITS
+    if (touchingXdrZone) {
+        state.lastXdrActivityMs = now
+    }
+
     try {
         if (nextNits > XDR_SDR_MAX_NITS) {
             if (typeof hdr.setSDRBoost === "function") {
                 hdr.setSDRBoost(id, nextNits)
-            }
-        } else if (!done) {
-            // Smoothly glide through the 480-nit boundary before committing official SDR white level
-            if (typeof hdr.setSDRBoost === "function") {
-                hdr.setSDRBoost(id, Math.max(XDR_MIN_NITS, nextNits))
-            } else {
-                hdr.setSDRBrightness(id, Math.round(Math.max(XDR_MIN_NITS, nextNits)))
             }
         } else {
             const finalSdrNits = Math.round(Math.max(XDR_MIN_NITS, Math.min(XDR_SDR_MAX_NITS, nextNits)))
@@ -1946,6 +1985,7 @@ function stepXdrSlew(id) {
     syncMonitorXdrFields(id, nextNits)
 
     if (done) {
+        state.lastDirection = 0
         stopXdrSlew(state)
     }
 }
@@ -1953,6 +1993,7 @@ function stepXdrSlew(id) {
 function setXdrTargetNits(id, targetNits, monitor) {
     const clampedTarget = Math.max(XDR_MIN_NITS, targetNits)
     const state = getOrCreateXdrState(id, monitor)
+    const now = Date.now()
 
     // Pure standard SDR path (neither currently boosted nor targeting > 480 nits)
     if (state.currentNits <= XDR_SDR_MAX_NITS && clampedTarget <= XDR_SDR_MAX_NITS && !state.isSlewing) {
@@ -1961,6 +2002,7 @@ function setXdrTargetNits(id, targetNits, monitor) {
         state.currentNits = rounded
         state.targetNits = rounded
         state.osSdrNits = rounded
+        state.lastDirection = 0
         syncMonitorXdrFields(id, rounded)
         return ok
     }
@@ -1976,10 +2018,19 @@ function setXdrTargetNits(id, targetNits, monitor) {
         return ok
     }
 
+    // Dampen rapid direction reversals while actively boosted above 480 nits
+    if (state.currentNits > XDR_SDR_MAX_NITS) {
+        const requestedDir = clampedTarget > state.currentNits + 0.5 ? 1 : (clampedTarget < state.currentNits - 0.5 ? -1 : 0)
+        if (requestedDir !== 0 && state.lastDirection !== 0 && requestedDir !== state.lastDirection) {
+            state.reversalHoldUntilMs = now + XDR_REVERSAL_HOLD_MS
+        }
+        state.lastXdrActivityMs = now
+    }
+
     state.targetNits = clampedTarget
     if (!state.isSlewing) {
         state.isSlewing = true
-        state.lastTickMs = Date.now()
+        state.lastTickMs = now
         // Advance immediately on first tick so small hotkey nudges feel responsive
         stepXdrSlew(id)
         if (state.isSlewing) {

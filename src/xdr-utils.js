@@ -24,6 +24,12 @@ const XDR_SDR_BREAKPOINT_PERCENT = 60
 const XDR_SAFE_DOWN_SLEW_NITS_PER_SEC = 100
 const XDR_UP_SLEW_NITS_PER_SEC = 150
 const XDR_SLEW_TICK_MS = 33
+// Brief hold when reversing direction while > 480 nits so rapidly scrubbing a slider
+// back and forth cannot oscillate the Pro Display XDR backlight power rail.
+const XDR_REVERSAL_HOLD_MS = 180
+// Guard window after XDR activity during which Apple USB HID polling (ALS / brightness)
+// is paused so USB control transfers never collide with high-power backlight transitions.
+const XDR_USB_SETTLE_MS = 2500
 
 function clampXdrMaxNits(value) {
     const parsed = Number(value)
@@ -92,6 +98,8 @@ module.exports = {
     XDR_SAFE_DOWN_SLEW_NITS_PER_SEC,
     XDR_UP_SLEW_NITS_PER_SEC,
     XDR_SLEW_TICK_MS,
+    XDR_REVERSAL_HOLD_MS,
+    XDR_USB_SETTLE_MS,
     clampXdrMaxNits,
     getXdrMaxNitsForMonitor,
     isXdrEnabledForMonitor,
