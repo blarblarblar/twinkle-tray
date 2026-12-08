@@ -1642,6 +1642,11 @@ function usesGammaSlider(monitor) {
   return (monitor?.gammaBrightness >= 0)
 }
 
+// Per-display opt-in: the primary slider drives Windows HDR SDR/XDR brightness.
+function usesSdrAsMainSlider(monitor) {
+  return Boolean(monitor?.hdr === "active" && settings.sdrAsMainSliderDisplays?.[monitor?.key])
+}
+
 // The gamma slider spans the ramp's usable range. It's mapped here, after the
 // display's own normalization, so the user's min/max and calibration still apply.
 function sliderLevelToGammaLevel(level) {
@@ -1947,7 +1952,7 @@ function applyProfile(profile = {}, useTransition = false, transitionSpeed = 1, 
         if(shouldSkipDisplay(monitor)) continue;
 
         // Apply brightness to valid display types
-        if (monitor.type == "wmi" || monitor.type == "studio-display" || monitor.type == "software" || (monitor.type == "ddcci" && monitor.brightnessType) || usesGammaSlider(monitor)) {
+        if (monitor.type == "wmi" || monitor.type == "studio-display" || monitor.type == "software" || (monitor.type == "ddcci" && monitor.brightnessType) || usesGammaSlider(monitor) || usesSdrAsMainSlider(monitor)) {
           // Replace DDC/CI brightness with SDR
           if(settings.sdrAsMainSliderDisplays?.[monitor.key] && monitor.hdr === "active") {
             monitor.brightness = monitor.sdrLevel
@@ -2202,7 +2207,7 @@ async function hotkeyOverlayShow() {
   panelState = "overlay"
   let monitorCount = 0
   Object.values(monitors).forEach((monitor) => {
-    if ((monitor.type === "ddcci" || monitor.type === "studio-display" || monitor.type === "wmi" || monitor.type === "software" || usesGammaSlider(monitor)) && (settings?.hideDisplays?.[monitor.key] !== true)) monitorCount++;
+    if ((monitor.type === "ddcci" || monitor.type === "studio-display" || monitor.type === "wmi" || monitor.type === "software" || usesGammaSlider(monitor) || monitor.hdr === "active") && (settings?.hideDisplays?.[monitor.key] !== true)) monitorCount++;
   })
 
   if (monitorCount && settings.linkedLevelsActive) {
@@ -3546,8 +3551,8 @@ function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness
 
     // Feature VCPs need the enriched monitor map. A Fast-only result can be
     // used for brightness, but queue feature work until it is safe to run.
-    if ((monitor.featuresPending || monitor.featuresRefreshing) && vcp !== "gamma"
-      && ((vcp !== "brightness" && vcp !== "sdr") || monitor.type === "none")) {
+    if ((monitor.featuresPending || monitor.featuresRefreshing) && vcp !== "gamma" && vcp !== "sdr"
+      && (vcp !== "brightness" || monitor.type === "none")) {
       deferFeatureUpdate(monitor, newLevel, useCap, vcpValue, clearTransition, raw)
       return true
     }
@@ -3721,7 +3726,7 @@ function updateAllBrightness(brightness, mode = "offset") {
   // Update internal brightness values
   for (let key in monitors) {
     const monitor = monitors[key]
-    if (monitor.type !== "none" || usesGammaSlider(monitor)) {
+    if (monitor.type !== "none" || usesGammaSlider(monitor) || usesSdrAsMainSlider(monitor)) {
 
       // Replace DDC/CI brightness with SDR
       if(settings.sdrAsMainSliderDisplays?.[monitor.key] && monitor.hdr === "active") {

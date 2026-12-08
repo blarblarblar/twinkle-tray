@@ -214,3 +214,15 @@ For anyone considering running a Pro Display XDR on Windows 11:
 | **Low-APL Peak Desktop Boost (`> 1,000 → 1,600 nits`)** | Yes (Lunar XDR / Apple EDR) | Not yet for SDR desktop *(HDR games/video still reach `1,600 nits` peak natively)* |
 | **Sub-80-nit Dimming in HDR Mode** | Yes | Windows DWM clamps `DwmpSDRToHDRBoost` floor at `1.0×` (`80 nits`); switch to SDR for `4-nit` night floor |
 | **Reference Mode Switching & Firmware Updates** | Yes (native Apple TCON protocol) | Requires a Mac (the display remembers its last macOS Reference Mode) |
+
+---
+
+### 7. Troubleshooting
+
+#### `Communication Method: None ❌` / `LIBUSB_TRANSFER_TIMED_OUT` (USB HID Controller Wedged)
+If WinUSB (`libwdi`) is already installed on `VID_05AC&PID_9243` and Windows Device Manager shows the device as healthy, yet Twinkle Tray suddenly reports **`Communication Method: None`** (and session logs show `LIBUSB_TRANSFER_TIMED_OUT` across HID interfaces `0–4`), the Pro Display XDR's internal USB HID controller has entered a wedged state:
+1. **Unplugging the DisplayPort/USB-C cable alone is NOT sufficient** — the display's internal controller remains powered while AC power is connected.
+2. **Pull the AC power cord** from the back of the Pro Display XDR (or wall outlet), wait **10 seconds**, and reconnect AC power.
+3. Restart Twinkle Tray (or click **Refresh Displays**). Hardware USB HID brightness (`Studio Display`) and dual ambient light sensors recover immediately.
+
+> Note: Twinkle Tray backs off automatically for 15 seconds after consecutive USB HID timeouts so a wedged USB endpoint will no longer freeze startup or delay Windows HDR/XDR brightness sliders.

@@ -626,6 +626,23 @@ body[data-is-win11="true"] {
                     }
                 }
             }
+
+            &.hdr-only-sdr .feature-row.feature-sdr {
+                display: flex;
+                height: 28px;
+                margin: 0;
+                padding: 0;
+
+                .feature-icon {
+                    padding: 0;
+                    width: 26px;
+                    justify-content: flex-start;
+                    .text {
+                        font-size: 10px;
+                        padding-right: 0;
+                    }
+                }
+            }
         }
 
         .monitor-item {

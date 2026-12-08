@@ -392,7 +392,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                 // For HDR displays that only support SDR, the HDR slider is displayed directly instead of the regular brightness slider.
                 if (isHDROnlySDR) {
                   return (
-                    <div className="monitor-sliders extended" key={monitor.key}>
+                    <div className="monitor-sliders extended hdr-only-sdr" key={monitor.key}>
                       <div className="monitor-item" style={{ height: "auto", paddingBottom: "18px" }}>
                         <div className="name-row">
                           <div className="icon"><span>&#xE7F4;</span></div>
@@ -412,7 +412,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                 )
               } else {
                 return (
-                  <div className="monitor-sliders extended" key={monitor.key}>
+                  <div className={`monitor-sliders extended${isHDROnlySDR ? " hdr-only-sdr" : ""}`} key={monitor.key}>
                     <div className="monitor-item" style={{ height: "auto", paddingBottom: "18px" }}>
                       <div className="name-row">
                         <div className="icon">{(monitor.type == "wmi" ? <span>&#xE770;</span> : <span>&#xE7F4;</span>)}</div>
@@ -429,7 +429,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                       </div>
                     )}
                     <DDCCISliders monitor={monitor} monitorFeatures={monitorFeatures} scrollAmount={window.settings?.scrollFlyoutAmount} />
-                    {showHDRSliders ? <HDRSliders monitor={monitor} onSDRChange={handleSDRChange} scrollAmount={window.settings?.scrollFlyoutAmount} /> : null}
+                    {(showHDRSliders || isHDROnlySDR) ? <HDRSliders monitor={monitor} onSDRChange={handleSDRChange} scrollAmount={window.settings?.scrollFlyoutAmount} /> : null}
                   </div>
                 )
               }

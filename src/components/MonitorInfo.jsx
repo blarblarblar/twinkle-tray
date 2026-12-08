@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react"
 import Slider from "./Slider"
 import TranslateReact from "../TranslateReact"
-import { displayLevel } from "./utilts/monitor.util"
+import { displayLevel, getHDRSummary } from "./utilts/monitor.util"
 const { scaleVolume, unscaleVolume } = require("../volume-utils")
 const { scaleFeature, unscaleFeature } = require("../feature-utils")
 
@@ -180,15 +180,6 @@ function getGammaLevel(monitor) {
 
     // Ramps are only read while a gamma feature is switched on
     return (gammaFeaturesActive() ? "Read failed" : "Not read")
-}
-
-function getHDRSummary(monitor, T) {
-    const base = (monitor.hdr == "active" ? T.t("GENERIC_ACTIVE") : monitor.hdr == "supported" ? T.t("GENERIC_SUPPORTED") : T.t("GENERIC_UNSUPPORTED"))
-    if (monitor.hdr !== "active") return base
-    const details = []
-    if (monitor.hdrMaxLuminance > 0) details.push(`${Math.round(monitor.hdrMaxLuminance)} nits peak`)
-    if (monitor.sdrNits > 0) details.push(`${Math.round(monitor.sdrNits)} nits current`)
-    return details.length > 0 ? `${base} (${details.join(" · ")})` : base
 }
 
 function getDebugMonitorType(type) {

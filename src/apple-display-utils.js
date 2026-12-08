@@ -60,18 +60,15 @@ const APPLE_DISPLAY_PROFILES = Object.freeze({
     })
 })
 
+const DEVICE_TIMEOUT_COOLDOWN_MS = 15000
+const CONSECUTIVE_HID_TIMEOUT_ABORT = 2
+
 const deviceMutexesByKey = new Map()
 const deviceMutexesByObject = new WeakMap()
 const alsInterfaceCacheByKey = new Map()
 const alsInterfaceCacheByObject = new WeakMap()
-
-function getDeviceCacheKey(dev) {
-    const desc = dev?.deviceDescriptor
-    if (typeof dev?.busNumber === "number" && typeof dev?.deviceAddress === "number" && desc) {
-        return `${dev.busNumber}:${dev.deviceAddress}:${desc.idVendor}:${desc.idProduct}`
-    }
-    return null
-}
+const deviceTimeoutCooldownByKey = new Map()
+const deviceTimeoutCooldownByObject = new WeakMap()
 
 function getDeviceCacheKey(dev) {
     const desc = dev?.deviceDescriptor
@@ -95,6 +92,11 @@ function pruneStaleDeviceCaches(activeDevices = []) {
     for (const key of alsInterfaceCacheByKey.keys()) {
         if (!activeKeys.has(key)) {
             alsInterfaceCacheByKey.delete(key)
+        }
+    }
+    for (const key of deviceTimeoutCooldownByKey.keys()) {
+        if (!activeKeys.has(key)) {
+            deviceTimeoutCooldownByKey.delete(key)
         }
     }
 }
@@ -132,6 +134,37 @@ function isWinUsbDriverMissingError(err) {
     if (err.errno === -12 || err.errno === -3) return true
     const message = String(err.message || err)
     return /LIBUSB_ERROR_NOT_SUPPORTED|LIBUSB_ERROR_ACCESS/i.test(message)
+}
+
+function isLibusbTimeoutError(err) {
+    if (!err) return false
+    if (err.errno === 2) return true
+    const message = String(err.message || err)
+    return /LIBUSB_TRANSFER_TIMED_OUT|LIBUSB_ERROR_TIMEOUT/i.test(message)
+}
+
+function isDeviceInTimeoutCooldown(dev, now = Date.now()) {
+    const key = getDeviceCacheKey(dev)
+    const expiresAt = key ? deviceTimeoutCooldownByKey.get(key) : deviceTimeoutCooldownByObject.get(dev)
+    if (typeof expiresAt !== "number") return false
+    if (now >= expiresAt) {
+        clearDeviceTimeoutCooldown(dev)
+        return false
+    }
+    return true
+}
+
+function markDeviceTimeoutCooldown(dev, cooldownMs = DEVICE_TIMEOUT_COOLDOWN_MS, now = Date.now()) {
+    const expiresAt = now + cooldownMs
+    const key = getDeviceCacheKey(dev)
+    if (key) deviceTimeoutCooldownByKey.set(key, expiresAt)
+    else deviceTimeoutCooldownByObject.set(dev, expiresAt)
+}
+
+function clearDeviceTimeoutCooldown(dev) {
+    const key = getDeviceCacheKey(dev)
+    if (key) deviceTimeoutCooldownByKey.delete(key)
+    else deviceTimeoutCooldownByObject.delete(dev)
 }
 
 function getCachedAlsSpecs(dev) {
@@ -354,8 +387,15 @@ function releaseInterfaceAsync(iface) {
 }
 
 async function discoverAndClaimBrightnessInterface(dev, productId, log = console.log) {
+    if (isDeviceInTimeoutCooldown(dev)) {
+        throw new Error(
+            `Apple display PID 0x${productId.toString(16)} USB HID endpoint is temporarily unresponsive (cooling down after repeated timeouts). If this persists, power-cycle the display (unplug AC power).`
+        )
+    }
+
     const interfaces = Array.isArray(dev.interfaces) ? dev.interfaces : []
     const hidInterfaces = interfaces.filter(iface => iface?.descriptor?.bInterfaceClass === USB_CLASS_HID)
+    let consecutiveTimeouts = 0
 
     for (const candidate of hidInterfaces) {
         const ifaceNumber = typeof candidate.interfaceNumber === "number"
@@ -378,13 +418,25 @@ async function discoverAndClaimBrightnessInterface(dev, productId, log = console
                 ifaceNumber,
                 reportDescLength
             )
+            consecutiveTimeouts = 0
 
             if (hidDescriptorHasBrightnessUsage(reportDesc)) {
                 matched = true
+                clearDeviceTimeoutCooldown(dev)
                 return { iface: candidate, interfaceNumber: ifaceNumber }
             }
         } catch (e) {
             log(`Fallback Apple display HID probe failed on interface ${ifaceNumber}`, e)
+            if (isLibusbTimeoutError(e)) {
+                consecutiveTimeouts++
+                if (consecutiveTimeouts >= CONSECUTIVE_HID_TIMEOUT_ABORT) {
+                    markDeviceTimeoutCooldown(dev)
+                    log(`Apple display PID 0x${productId.toString(16)} USB HID control pipe timed out repeatedly; aborting remaining interface probes. Power-cycling AC power usually recovers a wedged HID controller.`)
+                    break
+                }
+            } else {
+                consecutiveTimeouts = 0
+            }
         } finally {
             if (claimed && !matched) {
                 try {
@@ -833,9 +885,14 @@ function selectAmbientLightLux(sensors, mode = "max") {
 }
 
 async function discoverAlsInterfaceSpecs(dev, log = console.log) {
+    if (isDeviceInTimeoutCooldown(dev)) {
+        return []
+    }
+
     const interfaces = Array.isArray(dev.interfaces) ? dev.interfaces : []
     const hidInterfaces = interfaces.filter(iface => iface?.descriptor?.bInterfaceClass === USB_CLASS_HID)
     const discovered = []
+    let consecutiveTimeouts = 0
 
     for (const candidate of hidInterfaces) {
         const ifaceNumber = typeof candidate.interfaceNumber === "number"
@@ -857,6 +914,7 @@ async function discoverAlsInterfaceSpecs(dev, log = console.log) {
                 ifaceNumber,
                 reportDescLength
             )
+            consecutiveTimeouts = 0
 
             const specs = parseAmbientLightHidDescriptor(reportDesc)
             for (const spec of specs) {
@@ -867,6 +925,16 @@ async function discoverAlsInterfaceSpecs(dev, log = console.log) {
             }
         } catch (e) {
             log(`Apple ALS HID probe failed on interface ${ifaceNumber}`, e)
+            if (isLibusbTimeoutError(e)) {
+                consecutiveTimeouts++
+                if (consecutiveTimeouts >= CONSECUTIVE_HID_TIMEOUT_ABORT) {
+                    markDeviceTimeoutCooldown(dev)
+                    log("Apple ALS USB HID control pipe timed out repeatedly; aborting remaining interface probes.")
+                    break
+                }
+            } else {
+                consecutiveTimeouts = 0
+            }
         } finally {
             if (claimed) {
                 try {
@@ -900,6 +968,10 @@ async function readDeviceAmbientLightSensors(dev, options = {}) {
     const productId = desc.idProduct
     const modelName = APPLE_ALS_MODEL_NAMES[productId] || "Apple Display"
 
+    if (isDeviceInTimeoutCooldown(dev)) {
+        return []
+    }
+
     return runExclusive(async () => {
         let opened = false
         try {
@@ -909,7 +981,9 @@ async function readDeviceAmbientLightSensors(dev, options = {}) {
             let specs = options.skipCache ? null : getCachedAlsSpecs(dev)
             if (!specs) {
                 specs = await discoverAlsInterfaceSpecs(dev, log)
-                if (!options.skipCache) setCachedAlsSpecs(dev, specs)
+                if (!options.skipCache && !isDeviceInTimeoutCooldown(dev)) {
+                    setCachedAlsSpecs(dev, specs)
+                }
             }
 
             const readings = []
@@ -1098,6 +1172,9 @@ module.exports = {
     getDeviceCacheKey,
     pruneStaleDeviceCaches,
     isWinUsbDriverMissingError,
+    isLibusbTimeoutError,
+    isDeviceInTimeoutCooldown,
+    clearDeviceTimeoutCooldown,
     getAppleDisplayProfile,
     isSupportedFallbackAppleDisplay,
     isSupportedAlsAppleDisplay,

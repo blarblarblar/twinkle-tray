@@ -18,7 +18,7 @@ import MonitorInfo from "./MonitorInfo"
 import MonitorFeatures from "./MonitorFeatures"
 import { SettingsOption, SettingsChild } from "./SettingsOption";
 import SafeRender from "./SafeRender";
-import { getMonitorName, isAdjustableDisplay, displayLevel } from './utilts/monitor.util';
+import { getMonitorName, isAdjustableDisplay, displayLevel, getHDRSummary } from './utilts/monitor.util';
 import { LightSensorSettings } from "./light-sensor/LightSensorSettings";
 const {
     XDR_CONFIG_MIN_NITS,
@@ -889,7 +889,7 @@ export default class SettingsWindow extends PureComponent {
                             <br />{T.t("SETTINGS_MONITORS_DETAILS_BRIGHTNESS")}: <b>{(monitor.type == "none" ? T.t("GENERIC_NOT_SUPPORTED") : brightness)}</b>
                             <br />{T.t("SETTINGS_MONITORS_DETAILS_MAX_BRIGHTNESS")}: <b>{(monitor.type !== "ddcci" && monitor.type !== "software" && monitor.type !== "studio-display" ? T.t("GENERIC_NOT_SUPPORTED") : brightnessMax)}</b>
                             <br />{T.t("SETTINGS_MONITORS_DETAILS_BRIGHTNESS_NORMALIZATION")}: <b>{(monitor.type == "none" ? T.t("GENERIC_NOT_SUPPORTED") : monitor.min + " - " + monitor.max)}</b>
-                            <br />{T.t("SETTINGS_MONITORS_DETAILS_HDR")}: <b>{(monitor.hdr == "active" ? T.t("GENERIC_ACTIVE") : monitor.hdr == "supported" ? T.t("GENERIC_SUPPORTED") : T.t("GENERIC_UNSUPPORTED"))}</b>
+                            <br />{T.t("SETTINGS_MONITORS_DETAILS_HDR")}: <b>{getHDRSummary(monitor, T)}</b>
                         </p>
                     </div>
                 )
@@ -1028,7 +1028,8 @@ export default class SettingsWindow extends PureComponent {
             } else {
                 return Object.values(this.state.monitors).map((monitor, index) => {
                     const enabled = (this.state.rawSettings?.sdrAsMainSliderDisplays?.[monitor.key] ? true : false)
-                    const recommendHint = (monitor.type === "studio-display" && monitor.hdr === "active" && !enabled)
+                    const isAppleProXDR = monitor.type === "studio-display" || String(monitor?.hwid?.[1] || "").toUpperCase() === "APPAE2D"
+                    const recommendHint = (isAppleProXDR && monitor.hdr === "active" && !enabled)
                         ? T.t("SETTINGS_MONITORS_SDR_RECOMMEND_XDR")
                         : undefined
 
