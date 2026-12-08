@@ -1,4 +1,4 @@
-const { getBrightnessFromLux } = require('../light-sensor.utilts');
+const { getLightSensorBrightnessForMonitor } = require('../light-sensor.utilts');
 const { selectAmbientLightLux } = require('../../apple-display-utils');
 
 const VALID_SENSOR_MODES = ['max', 'front', 'rear', 'average'];
@@ -11,6 +11,7 @@ class AppleDisplayLightSensor {
     this.sendToAllWindows = null;
     this.updateBrightnessThrottle = null;
     this.readSensorsFn = null;
+    this.getAppSettings = null;
     this.interval = null;
     this.activePollingSeconds = null;
     this.paused = false;
@@ -30,6 +31,10 @@ class AppleDisplayLightSensor {
 
   setReader(readSensorsFn) {
     this.readSensorsFn = readSensorsFn;
+  }
+
+  setAppSettingsGetter(getterFn) {
+    this.getAppSettings = typeof getterFn === 'function' ? getterFn : null;
   }
 
   getSensorMode() {
@@ -183,6 +188,7 @@ class AppleDisplayLightSensor {
       return;
     }
 
+    const appSettings = this.getAppSettings ? this.getAppSettings() : null;
     const monitorSettingsMap = this.settings.monitorSettings || {};
     for (const [key, monitor] of Object.entries(this.monitors)) {
       const monitorSetting = monitorSettingsMap[key];
@@ -191,12 +197,11 @@ class AppleDisplayLightSensor {
         continue;
       }
 
-      const { minLux = 5, maxLux = 250 } = monitorSetting;
-      if (maxLux - minLux <= 0) {
+      const brightness = getLightSensorBrightnessForMonitor(this.currentLux, monitor, monitorSetting, appSettings);
+      if (brightness === null) {
+        this.lastAppliedByMonitor.delete(key);
         continue;
       }
-
-      const brightness = getBrightnessFromLux(this.currentLux, minLux, maxLux);
       if (this.lastAppliedByMonitor.get(key) === brightness) {
         continue;
       }

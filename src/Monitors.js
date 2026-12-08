@@ -218,10 +218,12 @@ async function handleMonitorMessage(data) {
             })
         } else if (data.type === "readAppleAmbientLight") {
             let sensors = lastAppleAlsSensors
-            if (!isAnyXdrTransitionActive()) {
+            if (!shouldPauseAppleUsbHid()) {
                 sensors = await readAppleAmbientLightSensors()
                 if (Array.isArray(sensors) && sensors.length > 0) {
                     lastAppleAlsSensors = sensors
+                } else {
+                    lastAppleAlsSensors = []
                 }
             }
             process.send({
@@ -651,7 +653,7 @@ refreshMonitors = async (fullRefresh = false, ddcciType = "default", alwaysSendU
             }
 
             // Apple Studio displays
-            if (!appleStudioUnavailable) {
+            if (!appleStudioUnavailable && !shouldPauseAppleUsbHid()) {
                 try {
                     startTime = process.hrtime.bigint()
                     monitorsAppleStudio = await getStudioDisplay(monitors);
@@ -731,7 +733,7 @@ async function readKnownBrightness({ readDDC = true, includeFeatures = false } =
         }
     }
 
-    if (!appleStudioUnavailable && !isAnyXdrTransitionActive()) {
+    if (!appleStudioUnavailable && !shouldPauseAppleUsbHid()) {
         for (const monitorKey in monitors) {
             const monitor = monitors[monitorKey]
             if (monitor.type !== "studio-display") continue
@@ -875,7 +877,7 @@ getAllMonitors = async (ddcciMethod = "default", coreOnly = false) => {
     }
 
     // List Apple Studio displays
-    if (!appleStudioUnavailable) {
+    if (!appleStudioUnavailable && !shouldPauseAppleUsbHid()) {
         try {
             startTime = process.hrtime.bigint()
             monitorsAppleStudio = await getStudioDisplay(foundMonitors);
@@ -883,6 +885,9 @@ getAllMonitors = async (ddcciMethod = "default", coreOnly = false) => {
         } catch (e) {
             console.log("\x1b[41m" + "getStudioDisplay() failed!" + "\x1b[0m", e)
         }
+    } else if (shouldPauseAppleUsbHid()) {
+        preserveCachedStudioDisplays(foundMonitors)
+        console.log("getStudioDisplay() skipped while XDR boost is active.")
     } else {
         console.log("getStudioDisplay() skipped due to previous failure.")
     }
@@ -962,7 +967,7 @@ getAllMonitors = async (ddcciMethod = "default", coreOnly = false) => {
     }
 
     // Re-apply Studio Display control after DDC/CI, which may mark Apple displays as unsupported.
-    if (!appleStudioUnavailable) {
+    if (!appleStudioUnavailable && !shouldPauseAppleUsbHid()) {
         try {
             startTime = process.hrtime.bigint()
             monitorsAppleStudio = await getStudioDisplay(foundMonitors);
@@ -970,6 +975,8 @@ getAllMonitors = async (ddcciMethod = "default", coreOnly = false) => {
         } catch (e) {
             console.log("\x1b[41m" + "getStudioDisplay() failed!" + "\x1b[0m", e)
         }
+    } else if (shouldPauseAppleUsbHid()) {
+        preserveCachedStudioDisplays(foundMonitors)
     }
 
     // Internal display brightness (native WMI preferred, WMIC fallback)
@@ -1089,6 +1096,23 @@ function reportAppleWinUsbMissing(missingDevices) {
         process.send({
             type: "appleDisplayWinUsbStatus",
             missing: normalized
+        })
+    }
+}
+
+function preserveCachedStudioDisplays(targetMonitors) {
+    if (!monitors || !targetMonitors) return
+    for (const key in targetMonitors) {
+        const cached = monitors[key]
+        if (cached?.type !== "studio-display") continue
+        updateDisplay(targetMonitors, key, {
+            name: targetMonitors[key].name || cached.name,
+            type: "studio-display",
+            serial: cached.serial,
+            brightness: cached.brightness,
+            brightnessRaw: cached.brightnessRaw,
+            brightnessMax: cached.brightnessMax || 100,
+            brightnessValues: cached.brightnessValues
         })
     }
 }
@@ -1270,7 +1294,9 @@ getHDRDisplays = async (monitors) => {
     try {
         const displays = hdr.getDisplays()
         lastHDR = displays
+        const activePaths = new Set()
         for(const display of displays) {
+            activePaths.add(display.path)
             const hwid = display.path.split("#")
             const key = hwid[2]
             const hdrState = (display.hdrActive ? "active" : display.hdrEnabled ? "supported" : "unsupported")
@@ -1324,6 +1350,13 @@ getHDRDisplays = async (monitors) => {
 
             updateDisplay(monitors, key, newDisplay);
             displays[key] = display
+        }
+        // Drop stale XDR state for any display that is no longer present
+        for (const [trackedPath, trackedState] of xdrStateById.entries()) {
+            if (!activePaths.has(trackedPath)) {
+                stopXdrSlew(trackedState)
+                xdrStateById.delete(trackedPath)
+            }
         }
     } catch(e) {
         console.log("\x1b[41m" + "getHDRDisplays(): failed to access displays" + "\x1b[0m", e)
@@ -1876,9 +1909,10 @@ function findMonitorById(id) {
     return Object.values(monitors).find(mon => mon.id === id || mon.id?.indexOf(id) >= 0) || null
 }
 
-function isAnyXdrTransitionActive(now = Date.now()) {
+function shouldPauseAppleUsbHid(now = Date.now()) {
     for (const state of xdrStateById.values()) {
         if (state.isSlewing) return true
+        if (state.currentNits > XDR_SDR_MAX_NITS || state.targetNits > XDR_SDR_MAX_NITS) return true
         if (state.lastXdrActivityMs > 0 && (now - state.lastXdrActivityMs) < XDR_USB_SETTLE_MS) {
             return true
         }
@@ -1968,7 +2002,13 @@ function stepXdrSlew(id) {
     try {
         if (nextNits > XDR_SDR_MAX_NITS) {
             if (typeof hdr.setSDRBoost === "function") {
-                hdr.setSDRBoost(id, nextNits)
+                const ok = hdr.setSDRBoost(id, nextNits)
+                if (ok === false) {
+                    console.log(`XDR boost call failed for [${id}]; clearing stale XDR state`)
+                    stopXdrSlew(state)
+                    xdrStateById.delete(id)
+                    return
+                }
             }
         } else {
             const finalSdrNits = Math.round(Math.max(XDR_MIN_NITS, Math.min(XDR_SDR_MAX_NITS, nextNits)))
@@ -2090,7 +2130,7 @@ function setBrightness(brightness, id) {
                 // Check if user has set a custom brightness VCP code for this monitor
                 const hasCustomBrightnessVCP = monitor.hwid && ddcBrightnessVCPs[monitor.hwid[1]]
                 if (monitor.type == "studio-display") {
-                    if (monitor.hdr === "active") {
+                    if (monitor.hdr === "active" || shouldPauseAppleUsbHid()) {
                         // Apple Pro Display XDR / Studio Display ignores USB HID brightness
                         // while Windows HDR is active; skip redundant USB HID writes so rapid
                         // hotkeys or knobs never contend with ALS or XDR boost transitions.

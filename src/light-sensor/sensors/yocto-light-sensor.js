@@ -22,6 +22,7 @@ class YoctoLightSensor {
     this.monitors = null;
     this.sendToAllWindows = null;
     this.updateBrightnessThrottle = null;
+    this.getAppSettings = null;
     this.lastAppliedBrightness = null;
   }
 
@@ -30,6 +31,10 @@ class YoctoLightSensor {
     this.monitors = monitors;
     this.sendToAllWindows = sendToAllWindows;
     this.updateBrightnessThrottle = updateBrightnessThrottle;
+  }
+
+  setAppSettingsGetter(getterFn) {
+    this.getAppSettings = typeof getterFn === 'function' ? getterFn : null;
   }
 
   async changeSettings(settings) {
@@ -200,7 +205,7 @@ class YoctoLightSensor {
     }
     this.lastAppliedBrightness = brightness;
 
-    applyMonitorBrightnessFromLux(this.currentLux, this.monitors, this.settings.monitorSettings, this.updateBrightnessThrottle);
+    applyMonitorBrightnessFromLux(this.currentLux, this.monitors, this.settings.monitorSettings, this.updateBrightnessThrottle, this.getAppSettings ? this.getAppSettings() : null);
   }
 
   _getStatus() {

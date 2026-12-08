@@ -81,6 +81,7 @@ const monitorRules = require('./monitor-rules.json')
 const knownDDCBrightnessVCPs = monitorRules?.ddcBrightnessCodes
 const {
   XDR_SDR_MAX_NITS,
+  XDR_SDR_BREAKPOINT_PERCENT,
   getXdrMaxNitsForMonitor,
   isXdrEnabledForMonitor,
   sdrLevelToNits,
@@ -1916,19 +1917,19 @@ function getKnownDisplays(useCurrentMonitors) {
 }
 
 // Look up all known displays and re-apply last brightness
-function setKnownBrightness(useCurrentMonitors = false, useTransition = false, transitionSpeed = 1) {
+function setKnownBrightness(useCurrentMonitors = false, useTransition = false, transitionSpeed = 1, capXdrToSdr = false) {
 
   console.log(`\x1b[36mSetting brightness for known displays\x1b[0m`, useCurrentMonitors, useTransition, transitionSpeed)
 
   const known = getKnownDisplays(useCurrentMonitors)
-  applyProfile(known, useTransition, transitionSpeed)
+  applyProfile(known, useTransition, transitionSpeed, false, capXdrToSdr)
 
   // Brightness alone won't restore a ramp that an event cleared, since the
   // tracked level still matches what we last set.
   reapplyGammaRamps()
 }
 
-function applyProfile(profile = {}, useTransition = false, transitionSpeed = 1, skipBadDisplays = false) {
+function applyProfile(profile = {}, useTransition = false, transitionSpeed = 1, skipBadDisplays = false, capXdrToSdr = false) {
 
   applyOrder(profile)
   applyRemaps(profile)
@@ -1955,7 +1956,11 @@ function applyProfile(profile = {}, useTransition = false, transitionSpeed = 1, 
         if (monitor.type == "wmi" || monitor.type == "studio-display" || monitor.type == "software" || (monitor.type == "ddcci" && monitor.brightnessType) || usesGammaSlider(monitor) || usesSdrAsMainSlider(monitor)) {
           // Replace DDC/CI brightness with SDR
           if(settings.sdrAsMainSliderDisplays?.[monitor.key] && monitor.hdr === "active") {
-            monitor.brightness = monitor.sdrLevel
+            let targetSdrLevel = monitor.sdrLevel
+            if (capXdrToSdr && isXdrEnabledForMonitor(monitor, settings) && Number.isFinite(targetSdrLevel)) {
+              targetSdrLevel = Math.min(targetSdrLevel, XDR_SDR_BREAKPOINT_PERCENT)
+            }
+            monitor.brightness = targetSdrLevel
           }
           updateBrightness(monitor.id, monitor.brightness)
         }
@@ -5663,7 +5668,7 @@ function addEventListeners() {
   ipcMain.on('request-apple-light-sensor-status', () => {
     lightSensor.sendAppleStatus();
   });
-  lightSensor.start(settings.lightSensor, monitors, sendToAllWindows, updateBrightnessThrottle, writeSettings);
+  lightSensor.start(settings.lightSensor, monitors, sendToAllWindows, updateBrightnessThrottle, writeSettings, () => settings);
 }
 
 let handleAccentChangeTimeout = false
@@ -5704,6 +5709,10 @@ function handleMonitorChange(t, e, d) {
 
   console.log("Hardware change detected.")
 
+  // Clear stale XDR slew tracking immediately so a reconnecting display
+  // never jumps from a pre-disconnect boosted nit level.
+  monitorsThread.sendNow({ type: "clearXdrState" })
+
   const block = blockBadDisplays("handleMonitorChange")
 
   // Defer actions for a moment just in case of repeat events
@@ -5720,9 +5729,9 @@ function handleMonitorChange(t, e, d) {
     // This prevents overwriting brightness that was manually set before shutdown
     if (!settings.disableAutoApply) {
       if (isStartupGracePeriod) {
-        setKnownBrightness(true); // useCurrentMonitors = true to preserve current brightness
+        setKnownBrightness(true, false, 1, true); // useCurrentMonitors = true, cap XDR to safe 480 nits
       } else {
-        setKnownBrightness();
+        setKnownBrightness(false, false, 1, true); // cap XDR to safe 480 nits on hardware reconnect
       }
     }
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments
