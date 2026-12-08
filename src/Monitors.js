@@ -1170,6 +1170,41 @@ getStudioDisplay = async (monitors) => {
     return displays
 }
 
+const studioDisplayBrightnessQueues = new Map()
+
+function queueStudioDisplayBrightness(serial, brightness) {
+    const key = serial || "__default__"
+    let queue = studioDisplayBrightnessQueues.get(key)
+    if (!queue) {
+        queue = { running: false, pendingBrightness: null, hasPending: false }
+        studioDisplayBrightnessQueues.set(key, queue)
+    }
+    queue.pendingBrightness = brightness
+    queue.hasPending = true
+
+    if (queue.running) return
+    queue.running = true
+
+    ;(async () => {
+        try {
+            while (queue.hasPending) {
+                const nextBrightness = queue.pendingBrightness
+                queue.hasPending = false
+                try {
+                    await setStudioDisplayBrightness(serial, nextBrightness)
+                } catch (e) {
+                    console.log("\x1b[41m" + "queueStudioDisplayBrightness(): failed" + "\x1b[0m", e)
+                }
+            }
+        } finally {
+            queue.running = false
+            if (!queue.hasPending) {
+                studioDisplayBrightnessQueues.delete(key)
+            }
+        }
+    })()
+}
+
 setStudioDisplayBrightness = async (serial, brightness) => {
     const monitorKey = monitors && Object.keys(monitors).find(key => monitors[key]?.serial === serial)
     if (monitorKey && monitorsAppleStudio[monitorKey]) {
@@ -1177,6 +1212,7 @@ setStudioDisplayBrightness = async (serial, brightness) => {
             await monitorsAppleStudio[monitorKey].setBrightness(brightness)
             return true
         } catch (e) {
+            delete monitorsAppleStudio[monitorKey]
             console.log("\x1b[41m" + "setStudioDisplayBrightness(): cached Apple display failed, retrying discovery" + "\x1b[0m", e)
         }
     }
@@ -2003,7 +2039,13 @@ function setBrightness(brightness, id) {
                 // Check if user has set a custom brightness VCP code for this monitor
                 const hasCustomBrightnessVCP = monitor.hwid && ddcBrightnessVCPs[monitor.hwid[1]]
                 if (monitor.type == "studio-display") {
-                    setStudioDisplayBrightness(monitor.serial, brightness)
+                    if (monitor.hdr === "active") {
+                        // Apple Pro Display XDR / Studio Display ignores USB HID brightness
+                        // while Windows HDR is active; skip redundant USB HID writes so rapid
+                        // hotkeys or knobs never contend with ALS or XDR boost transitions.
+                        return true
+                    }
+                    queueStudioDisplayBrightness(monitor.serial, brightness)
                 } else if (monitor.type === "software") {
                     if (setSoftwareBrightness(monitor, brightness) === false) {
                         console.log(`Couldn't set software brightness for monitor ${monitor.id}`)

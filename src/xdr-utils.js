@@ -15,11 +15,14 @@ const XDR_DEFAULT_MAX_NITS = 1000
 const XDR_SDR_BREAKPOINT_PERCENT = 60
 
 // Empirically verified on Apple Pro Display XDR (Windows 11, Light & Dark Mode):
-//   - Fast drops >= -233 nits/s trigger a Pro Display XDR TCON/USB surprise removal (~450ms post-drop).
-//   - Linear drops up to -150 nits/s passed 7/7 trials (including 60s 1000-nit soaks in Light & Dark Mode).
-//   - -100 nits/s provides a wide safety margin while keeping small adjustments snappy (~0.5s for -50 nits).
+//   - Fast drops >= -233 nits/s and rapid upward bursts (+400 nits/s via rotary knob)
+//     can trigger a Pro Display XDR TCON/USB surprise removal (Kernel-PnP Event 1010).
+//   - Controlled ramps (+232 nits/s up, -50..-150 nits/s down) passed 7/7 trials
+//     (including 60s 1000-nit soaks in Light & Dark Mode).
+//   - +150 nits/s up and -100 nits/s down enforce a wide bidirectional safety margin
+//     regardless of how fast a slider or keyboard rotary knob is spun.
 const XDR_SAFE_DOWN_SLEW_NITS_PER_SEC = 100
-const XDR_UP_SLEW_NITS_PER_SEC = 400
+const XDR_UP_SLEW_NITS_PER_SEC = 150
 const XDR_SLEW_TICK_MS = 33
 
 function clampXdrMaxNits(value) {
