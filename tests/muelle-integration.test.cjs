@@ -282,3 +282,19 @@ test('Tray icon descriptor resolves dark/light themes and all 3 icon styles with
   assert.equal(resolveTrayIconDescriptor({ settingsIcon: 'unknown', systemUsesLightTheme: undefined, shouldUseDarkColors: false }).themeDir, 'light')
   assert.equal(resolveTrayIconDescriptor({ settingsIcon: 'unknown', systemUsesLightTheme: undefined, shouldUseDarkColors: false }).iconName, 'icon')
 })
+
+test('package.json unpacks every tray-icons asset included in build.files (prevents ASAR offset shift)', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+  const normalize = p => p.replace(/\\/g, '/')
+  const trayFiles = (pkg.build?.files || []).map(normalize).filter(p => p.startsWith('src/assets/tray-icons/'))
+  const unpacked = new Set((pkg.build?.asarUnpack || []).map(normalize))
+
+  assert.ok(trayFiles.includes('src/assets/tray-icons/dark/*@2x.png'))
+  assert.ok(trayFiles.includes('src/assets/tray-icons/light/*@2x.png'))
+  for (const pattern of trayFiles) {
+    assert.ok(
+      unpacked.has(pattern),
+      `build.files entry "${pattern}" must also be in build.asarUnpack to avoid electron-builder ASAR corruption`
+    )
+  }
+})

@@ -174,7 +174,9 @@
       "node_modules\\sharp\\**\\*",
       "**\\*.node",
       "src\\assets\\tray-icons\\dark\\*.ico",
+      "src\\assets\\tray-icons\\dark\\*@2x.png",
       "src\\assets\\tray-icons\\light\\*.ico",
+      "src\\assets\\tray-icons\\light\\*@2x.png",
       "src\\assets\\logo.ico"
     ],
     "win": {
