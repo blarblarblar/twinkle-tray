@@ -23,6 +23,7 @@ import { LightSensorSettings } from "./light-sensor/LightSensorSettings";
 const {
     XDR_CONFIG_MIN_NITS,
     XDR_CONFIG_MAX_NITS,
+    XDR_RECOMMENDED_MAX_NITS,
     XDR_DEFAULT_MAX_NITS,
     clampXdrMaxNits
 } = require("../xdr-utils");
@@ -1073,19 +1074,37 @@ export default class SettingsWindow extends PureComponent {
             } else {
                 return Object.values(this.state.monitors).map((monitor) => {
                     const enabled = (this.state.rawSettings?.xdrBrightnessDisplays?.[monitor.key] ? true : false)
+                    const draftRaw = this.state.xdrMaxNitsDrafts[monitor.key]
+                    const savedMaxNits = this.getXDRMaxNits(monitor)
+                    const draftParsed = draftRaw !== undefined ? parseInt(draftRaw, 10) : NaN
+                    const effectiveMaxNits = Number.isFinite(draftParsed) ? draftParsed : savedMaxNits
+                    const showHighNitsWarning = enabled && effectiveMaxNits > XDR_RECOMMENDED_MAX_NITS
 
                     return (
-                        <SettingsChild key={monitor.key} className="breakpoint-child" icon="E7F4" title={getMonitorName(monitor, this.state.names)} description={this.getXDRMonitorNotice(monitor)} input={
-                            <>
-                                <div className="breakpoint-field" data-enabled={enabled} title={T.t("SETTINGS_MONITORS_XDR_MAX_NITS")}>
-                                    <input type="number" min={XDR_CONFIG_MIN_NITS} max={XDR_CONFIG_MAX_NITS} step={10} disabled={!enabled} value={this.state.xdrMaxNitsDrafts[monitor.key] ?? this.getXDRMaxNits(monitor)} onChange={(e) => { this.setXDRMaxNitsDraft(e.target.value, monitor) }} onBlur={(e) => { this.setXDRMaxNits(e.target.value, monitor) }} onKeyDown={(e) => { if (e.key === "Enter") e.target.blur() }} />
-                                    <div className="suffix">nits</div>
+                        <SettingsChild
+                            key={monitor.key}
+                            className="breakpoint-child"
+                            icon="E7F4"
+                            title={getMonitorName(monitor, this.state.names)}
+                            description={this.getXDRMonitorNotice(monitor)}
+                            content={showHighNitsWarning ? (
+                                <div className="xdr-high-nits-warning" role="alert">
+                                    <span className="icon">&#xE7BA;</span>
+                                    <span>{T.t("SETTINGS_MONITORS_XDR_HIGH_NITS_WARNING", XDR_RECOMMENDED_MAX_NITS)}</span>
                                 </div>
-                                <div className="inputToggle-generic">
-                                    <input onChange={(e) => { this.setXDRMonitor(e.target.checked, monitor) }} checked={enabled} data-checked={enabled} type="checkbox" />
-                                </div>
-                            </>
-                        } />
+                            ) : null}
+                            input={
+                                <>
+                                    <div className="breakpoint-field" data-enabled={enabled} title={T.t("SETTINGS_MONITORS_XDR_MAX_NITS")}>
+                                        <input type="number" min={XDR_CONFIG_MIN_NITS} max={XDR_CONFIG_MAX_NITS} step={10} disabled={!enabled} value={draftRaw ?? savedMaxNits} onChange={(e) => { this.setXDRMaxNitsDraft(e.target.value, monitor) }} onBlur={(e) => { this.setXDRMaxNits(e.target.value, monitor) }} onKeyDown={(e) => { if (e.key === "Enter") e.target.blur() }} />
+                                        <div className="suffix">nits</div>
+                                    </div>
+                                    <div className="inputToggle-generic">
+                                        <input onChange={(e) => { this.setXDRMonitor(e.target.checked, monitor) }} checked={enabled} data-checked={enabled} type="checkbox" />
+                                    </div>
+                                </>
+                            }
+                        />
                     )
                 })
             }

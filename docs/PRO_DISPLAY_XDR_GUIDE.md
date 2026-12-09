@@ -171,38 +171,45 @@ Once the Apple Display ALS enhancement is active in your build:
 
 When **Windows HDR** is active, the Pro Display XDR ignores USB HID brightness commands (`4–500 nits`) and renders the desktop using Windows' HDR10 PQ pipeline. Out of the box, Windows clamps desktop SDR content brightness at **`480 nits`** (`DISPLAYCONFIG_DEVICE_INFO_SET_SDR_WHITE_LEVEL = 6000` — passing `> 6000` returns kernel error `ERROR_INVALID_PARAMETER (87)` on Windows 11).
 
-#### How Twinkle Tray Unlocks `1,000 nits` Safely
+#### How Twinkle Tray Unlocks XDR Brightness Safely (`750 nits` Default, Up to `1,000 nits`)
 1. **Monitor Settings → SDR Replaces Primary Slider:** Turn **On** for the Pro Display XDR so the main flyout slider, hotkeys, Keychron knob, and Apple Ambient Light Sensor drive HDR/XDR brightness seamlessly.
-2. **Monitor Settings → XDR Brightness (Unlock > 480 nits):** Turn **On** and set your desired sustained ceiling (`520–1000 nits`, default **`1000 nits`**).
+2. **Monitor Settings → XDR Brightness (Unlock > 480 nits):** Turn **On** — defaults out of the box to **`750 nits`** (the empirically verified rock-solid ceiling, **+56% brighter** than Windows' `480-nit` SDR limit). Configurable from `520–1,000 nits`, with an inline stability warning if set above **`750 nits`**.
 3. **Piecewise Slider Scale:**
    - **`0% – 60%`** → **`80 – 480 nits`** (standard Windows HDR SDR range, synced with Windows Settings).
-   - **`60% – 100%`** → **`480 – 1,000 nits`** (**XDR Boost zone**, marked with a notch at `60%`, an amber/gold XDR highlight, and a live nit badge).
-4. **Automatic Bidirectional Slew-Rate & USB Contention Protection (`+150 nits/s` up, `-100 nits/s` down above `480 nits`):**
-   - Above `480 nits`, Twinkle Tray uses `dwmapi.dll` ordinal `#171` (`DwmpSDRToHDRBoost`) with a continuous 30 Hz target-tracking slew-rate limiter that caps upward ramps at **`+150 nits/s`** and downward ramps at **`-100 nits/s`**, plus a `180 ms` direction-reversal damper so rapidly scrubbing a slider back and forth cannot oscillate the backlight power rail.
-   - Standard `80–480 nit` SDR transitions remain instant (so dropping from `95% → 5%` glides safely from `935 → 480 nits` in ~4.5s and then steps straight to `113 nits`).
+   - **`60% – 100%`** → **`480 – maxNits`** (`750 nits` default; **XDR Boost zone**, marked with a notch at `60%`, an amber/gold XDR highlight, and a live nit badge).
+4. **Automatic Bidirectional Slew-Rate, USB Contention, & Auto-Restore Protection:**
+   - Above `480 nits`, Twinkle Tray uses `dwmapi.dll` ordinal `#171` (`DwmpSDRToHDRBoost`) with a continuous 30 Hz target-tracking slew-rate limiter (`+150 nits/s` up, `-100 nits/s` down), plus a `180 ms` direction-reversal damper so rapidly scrubbing a slider back and forth cannot oscillate the backlight power rail.
+   - Standard `80–480 nit` SDR transitions remain instant.
    - Redundant USB HID brightness writes/reads are suppressed while Windows HDR is active, and **all Apple USB HID polling (`PID 0x9243`, including Ambient Light Sensor)** automatically pauses for the entire time XDR Boost is active (`> 480 nits`, plus a `2.5s` settle window after returning `≤ 480 nits`) so WinUSB control transfers never collide with high-power backlight operation.
-   - Matching macOS Auto-Brightness, Ambient Light Sensors map `minLux..maxLux` onto the safe `0–60%` (`80–480 nit`) SDR ceiling when XDR Brightness is enabled, never auto-boost into `> 480 nits`, and respect manual XDR overrides until brightness returns `≤ 60%`. Hardware reconnects also clear stale XDR slew state and cap auto-restored brightness to `≤ 480 nits`.
+   - Matching macOS Auto-Brightness, Ambient Light Sensors map `minLux..maxLux` onto the safe `0–60%` (`80–480 nit`) SDR ceiling when XDR Brightness is enabled, never auto-boost into `> 480 nits`, and respect manual XDR overrides until brightness returns `≤ 60%`.
+   - Startup, wake/resume, and hardware reconnect auto-restores cap to `≤ 480 nits` (and display metrics refreshes never auto-re-apply `> 750 nits`) so a display can never enter a post-reset crash loop.
 
-#### Why Downward Slew-Rate Protection Is Required (Empirical Root-Cause Findings)
-Tested directly on **Apple Pro Display XDR (`APPAE2D`, USB `VID_05AC&PID_9243`, WinUSB / `libwdi`)**, **Windows 11 26H2**, **NVIDIA RTX 4090**, connected via **Belkin Charge and Sync Cable (CAZ001, DisplayPort + USB-A → USB-C)**:
+#### Native HDR10 `1,600 nits` Peak Highlights vs. Desktop SDR Boost
+- **Native HDR10 Peak (`1,600 nits`) is Safe and Automatic:** Windows reports `MaxLuminance = 1,600 nits` from the Pro Display XDR's EDID (`DXGI IDXGIOutput6::GetDesc1()`). Native HDR10 videos, photos, and games can automatically reach **`1,600 nits`** on small specular highlights (low Average Picture Level / APL — e.g., sun, fire, reflections) directly through the monitor's own HDR10 PQ tone-mapper.
+- Twinkle Tray's `750-nit` default ceiling **does not restrict** native HDR10 peak highlights — it only bounds **full-screen SDR desktop boost** (`DwmpSDRToHDRBoost`), where large white/bright desktop UI areas drive high full-screen backlight power across all 6K LED zones simultaneously.
+
+#### Why `750 nits` Is the Default Safe Ceiling (Empirical Root-Cause Findings)
+Tested directly on **Apple Pro Display XDR (`APPAE2D`, USB `VID_05AC&PID_9243`, WinUSB / `libwdi`)**, **Windows 11 26H2**, **NVIDIA RTX 4090**, connected via **Belkin Charge and Sync Cable (CAZ001, DisplayPort + USB-A → USB-C)** with Keychron Q-series keyboard (`VID_3434&PID_D028`) and Logitech BRIO (`VID_046D&PID_085E`) attached to the rear USB hub (`PID_9139`):
 
 - **EDID HDR Static Metadata reported to Windows:** `MaxLuminance = 1,600 nits`, `MaxFullFrameLuminance = 507 nits`, `MinLuminance = 0.0002 nits`.
-- **Root Cause of Unprotected Resets:** Whenever sustained desktop brightness exceeded `750 nits` and was dropped quickly (`≥ -233 nits/s` or instant restore to `480 nits`), Windows Kernel-PnP logged **Event ID `1010` (surprise removal)** **~0.44–0.47 seconds after the drop finished**, cascading across the monitor's entire internal controller (`USB HID PID_9243` → hub peripherals → `DISPLAY\APPAE2D` → `USB Hub PID_9139`).
-- **Controlled A/B Proof:** Rate-limiting the downward ramp eliminated **100%** of disconnects across both Light Mode and Dark Mode:
+- **Two distinct controller-reset failure modes observed above `750 nits`:**
+  1. **Fast downward transitions (`≥ -233 nits/s` from `≥ 760 nits`):** Triggered Windows Kernel-PnP **Event ID `1010` (surprise removal)** **~0.44–0.47s after the drop finished**, cascading across the monitor's internal controller (`USB HID PID_9243` → hub peripherals → `DISPLAY\APPAE2D` → `USB Hub PID_9139`). Solved by the `-100 nits/s` downward slew limiter.
+  2. **Sustained `1,000 nits` when thermally warm / under desktop + USB hub load:** While `1,000 nits` passed two `60s` soaks in cool morning testing (Light & Dark Mode), repeated afternoon/evening real-world sessions at **`1,000 nits`** triggered internal controller resets (`Event 1010`) **8.4–9.5 seconds after reaching `1,000 nits` even while completely idle** (zero brightness changes, zero USB HID polling). By contrast, **`750 nits`** passed **100% of all tests** across cold and warm states, Light and Dark Mode, and `500 ms` (Normal), `250 ms` (Fast), and `100 ms` (Ludicrous) update rates with **`0` disconnects**.
 
-| Theme | Target Nits | Hold Duration | Downward Ramp Rate | PnP Event `1010` | Result |
-| :--- | :---: | :---: | :--- | :---: | :---: |
-| Light Mode | `600 nits` | `10s` | Fast (`1.8s` smoothstep) | `0` | **PASS** |
-| Light Mode | `750 nits` | `60s` | Fast (`1.8s` smoothstep) | `0` | **PASS** |
-| Light Mode | `760 nits` | `60s` | Fast (`1.8s`, `-233 nits/s` peak) | `5` (`+0.442s` post-drop) | **FAIL** |
-| Light Mode | `760 nits` | `15s` | Slow (`8.0s` ramp-down) | `0` | **PASS** |
-| Light Mode | `850 nits` | `10s` | Fast (`1.8s`, `-308 nits/s` peak) | `4` (`+0.469s` post-drop) | **FAIL** |
-| Light Mode | `850 nits` | `10s` | Slow (`8.0s` ramp-down) | `0` | **PASS** |
-| Light Mode | `1,000 nits` | `0.6s–1.8s` | Fast / Instant (`0s–2.3s`) | `4–8` (4/4 trials) | **FAIL** |
-| Light Mode | **`1,000 nits`** | **`60s`** | **Linear `-50 nits/s` (`10.4s`)** | **`0`** | **PASS** |
-| Light Mode | **`1,000 nits`** | `8s` | **Linear `-75`, `-100`, `-125`, `-150 nits/s`** | **`0` (4/4 trials)** | **PASS** |
-| Dark Mode | **`1,000 nits`** | **`60s`** | **Linear `-100 nits/s` (`5.2s`)** | **`0`** | **PASS** |
-| Dark Mode | **`1,000 nits`** | `8s` | **Linear `-150 nits/s` (`3.5s`)** | **`0`** | **PASS** |
+| Theme & Thermal State | Target Nits | Duration / Workload | Ramp / Update Rate | PnP Event `1010` | Result |
+| :--- | :---: | :--- | :--- | :---: | :---: |
+| Light Mode (cool) | `600 nits` | `10s` hold | Fast (`1.8s` smoothstep) | `0` | **PASS** |
+| Light Mode (cool) | **`750 nits`** | **`60s` hold** | **Fast (`1.8s` smoothstep)** | **`0`** | **PASS** |
+| Light Mode (cool) | `760 nits` | `60s` hold | Fast (`1.8s`, `-233 nits/s` peak) | `5` (`+0.442s` post-drop) | **FAIL** |
+| Light Mode (cool) | `760 nits` | `15s` hold | Slow (`8.0s` ramp-down) | `0` | **PASS** |
+| Light Mode (cool) | `850 nits` | `10s` hold | Fast (`1.8s`, `-308 nits/s` peak) | `4` (`+0.469s` post-drop) | **FAIL** |
+| Light Mode (cool) | `850 nits` | `10s` hold | Slow (`8.0s` ramp-down) | `0` | **PASS** |
+| Light Mode (cool) | `1,000 nits` | `0.6s–1.8s` | Fast / Instant (`0s–2.3s`) | `4–8` (4/4 trials) | **FAIL** |
+| Light Mode (cool) | `1,000 nits` | `60s` hold | Linear `-50 nits/s` (`10.4s`) | `0` | **PASS** |
+| Light Mode (cool) | `1,000 nits` | `8s` hold | Linear `-75` to `-150 nits/s` | `0` (4/4 trials) | **PASS** |
+| Dark Mode (cool) | `1,000 nits` | `60s` / `8s` | Linear `-100` / `-150 nits/s` | `0` (2/2 trials) | **PASS** |
+| Dark Mode (warm, desktop + USB hub) | `1,000 nits` | Idle after `+150 nits/s` ramp | `100 ms` update rate, USB HID paused | `4–5` (`+8.4–9.5s` idle, 3/3) | **FAIL** |
+| **Dark Mode (warm, desktop + USB hub)** | **`750 nits`** | **Knob + slider + `10+ min` sustained** | **`500 ms`, `250 ms`, & `100 ms` (Ludicrous)** | **`0`** | **PASS** |
 
 #### Honest Comparison: Pro Display XDR on Windows 11 vs. macOS
 For anyone considering running a Pro Display XDR on Windows 11:
@@ -211,15 +218,25 @@ For anyone considering running a Pro Display XDR on Windows 11:
 | :--- | :--- | :--- |
 | **Native 6K 60Hz 10-bit P3 / HDR10** | Yes | Yes (with DP 1.4 DSC cable such as Belkin CAZ001) |
 | **SDR Hardware Brightness (`4–500 nits`)** | Yes | Yes (via USB HID + WinUSB) |
-| **Dual Ambient Light Sensors (Front/Rear)** | Yes | Yes (via Apple Display Light Sensor in Twinkle Tray) |
-| **Sustained XDR Desktop Boost (`480–1,000 nits`)** | Yes (native EDR / Lunar) | **Yes (via XDR Brightness + `-100 nits/s` downward ramp protection)** |
-| **Low-APL Peak Desktop Boost (`> 1,000 → 1,600 nits`)** | Yes (Lunar XDR / Apple EDR) | Not yet for SDR desktop *(HDR games/video still reach `1,600 nits` peak natively)* |
+| **Dual Ambient Light Sensors (Front/Rear)** | Yes | Yes (via Apple Display Light Sensor in Twinkle Tray, capped to `≤ 480 nits` when XDR is enabled) |
+| **Sustained XDR Desktop Boost (`> 480 nits`)** | Yes (native EDR / Lunar up to `1,000 nits`) | **Yes — `750 nits` safe default** (`+56%` over Windows' `480-nit` cap), configurable up to `1,000 nits` with warning + slew-rate protection |
+| **Native HDR10 Peak Highlights (`1,600 nits`)** | Yes | **Yes** — native HDR10 games/video reach `1,600 nits` on low-APL highlights automatically |
 | **Sub-80-nit Dimming in HDR Mode** | Yes | Windows DWM clamps `DwmpSDRToHDRBoost` floor at `1.0×` (`80 nits`); switch to SDR for `4-nit` night floor |
 | **Reference Mode Switching & Firmware Updates** | Yes (native Apple TCON protocol) | Requires a Mac (the display remembers its last macOS Reference Mode) |
 
 ---
 
-### 7. Troubleshooting
+### 7. Known Limitations & Backlog
+
+- **[Backlog Bug] Pro Display XDR `> 750 nits` Sustained Controller Reset Under Windows HDR (`Event 1010`):**
+  - **Symptom:** When driving sustained full-screen SDR desktop boost at `1,000 nits` (especially once the monitor has warmed up or has peripherals on the rear USB hub `PID_9139`), the Pro Display XDR internal controller can reset itself after ~8.4–9.5 seconds even while completely idle, triggering a cascade of Windows Kernel-PnP Event `1010` surprise removals (`PID_9243` → hub peripherals → `DISPLAY\APPAE2D` → `PID_9139`).
+  - **Mitigation in Twinkle Tray:** Out-of-the-box XDR ceiling is set to **`750 nits`** (0 disconnects across all cold/warm tests and `500/250/100 ms` update rates), with an inline Settings warning for values `> 750 nits`, bidirectional slew limiting (`+150 / -100 nits/s`), full Apple USB HID pause above `480 nits`, and safe auto-restore capping.
+  - **Future investigation / Apple reporting:** Investigate whether intermediate ceilings (`800–900 nits`), lower rear-USB-hub draw, or Thunderbolt vs. DP Alt Mode cables change the thermal/power threshold. *(Apple does not publish a public GitHub repository for Pro Display XDR firmware; firmware/hardware reports can be filed via [Apple Feedback Assistant](https://feedbackassistant.apple.com) under macOS / Displays.)*
+- **[Backlog Enhancement] Low-APL Peak Desktop Boost (`> 1,000 → 1,600 nits`) & Sub-80-nit HDR Night Dimming:** Deferred for future exploration.
+
+---
+
+### 8. Troubleshooting
 
 #### `Communication Method: None ❌` / `LIBUSB_TRANSFER_TIMED_OUT` (USB HID Controller Wedged)
 If WinUSB (`libwdi`) is already installed on `VID_05AC&PID_9243` and Windows Device Manager shows the device as healthy, yet Twinkle Tray suddenly reports **`Communication Method: None`** (and session logs show `LIBUSB_TRANSFER_TIMED_OUT` across HID interfaces `0–4`), the Pro Display XDR's internal USB HID controller has entered a wedged state:

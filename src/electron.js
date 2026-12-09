@@ -82,6 +82,7 @@ const knownDDCBrightnessVCPs = monitorRules?.ddcBrightnessCodes
 const {
   XDR_SDR_MAX_NITS,
   XDR_SDR_BREAKPOINT_PERCENT,
+  XDR_RECOMMENDED_MAX_NITS,
   getXdrMaxNitsForMonitor,
   isXdrEnabledForMonitor,
   sdrLevelToNits,
@@ -1917,19 +1918,20 @@ function getKnownDisplays(useCurrentMonitors) {
 }
 
 // Look up all known displays and re-apply last brightness
-function setKnownBrightness(useCurrentMonitors = false, useTransition = false, transitionSpeed = 1, capXdrToSdr = false) {
+// capXdrMode: false (no cap), true/"sdr" (cap to 480 nits), "recommended" (cap to 750 nits)
+function setKnownBrightness(useCurrentMonitors = false, useTransition = false, transitionSpeed = 1, capXdrMode = false) {
 
   console.log(`\x1b[36mSetting brightness for known displays\x1b[0m`, useCurrentMonitors, useTransition, transitionSpeed)
 
   const known = getKnownDisplays(useCurrentMonitors)
-  applyProfile(known, useTransition, transitionSpeed, false, capXdrToSdr)
+  applyProfile(known, useTransition, transitionSpeed, false, capXdrMode)
 
   // Brightness alone won't restore a ramp that an event cleared, since the
   // tracked level still matches what we last set.
   reapplyGammaRamps()
 }
 
-function applyProfile(profile = {}, useTransition = false, transitionSpeed = 1, skipBadDisplays = false, capXdrToSdr = false) {
+function applyProfile(profile = {}, useTransition = false, transitionSpeed = 1, skipBadDisplays = false, capXdrMode = false) {
 
   applyOrder(profile)
   applyRemaps(profile)
@@ -1957,8 +1959,14 @@ function applyProfile(profile = {}, useTransition = false, transitionSpeed = 1, 
           // Replace DDC/CI brightness with SDR
           if(settings.sdrAsMainSliderDisplays?.[monitor.key] && monitor.hdr === "active") {
             let targetSdrLevel = monitor.sdrLevel
-            if (capXdrToSdr && isXdrEnabledForMonitor(monitor, settings) && Number.isFinite(targetSdrLevel)) {
-              targetSdrLevel = Math.min(targetSdrLevel, XDR_SDR_BREAKPOINT_PERCENT)
+            if (capXdrMode && isXdrEnabledForMonitor(monitor, settings) && Number.isFinite(targetSdrLevel)) {
+              if (capXdrMode === "recommended") {
+                const maxNits = getXdrMaxNitsForMonitor(monitor, settings)
+                const safeLevel = nitsToSdrLevel(Math.min(maxNits, XDR_RECOMMENDED_MAX_NITS), true, maxNits)
+                targetSdrLevel = Math.min(targetSdrLevel, safeLevel)
+              } else {
+                targetSdrLevel = Math.min(targetSdrLevel, XDR_SDR_BREAKPOINT_PERCENT)
+              }
             }
             monitor.brightness = targetSdrLevel
           }
@@ -4918,7 +4926,7 @@ app.on("ready", async () => {
     isRefreshing = false
     await refreshMonitors(true, true, false, hasEnabledLinkedFeatures())
 
-    if (settings.brightnessAtStartup) setKnownBrightness();
+    if (settings.brightnessAtStartup) setKnownBrightness(false, false, 1, "sdr");
     if (settings.checkTimeAtStartup) {
       lastTimeEvent = false;
       setTimeout(() => handleBackgroundUpdate(true), 3500)
@@ -5817,7 +5825,7 @@ powerMonitor.on("resume", async () => {
     await refreshMonitors(true, true, true, hasEnabledLinkedFeatures())
 
     if (!settings.disableAutoRefresh) {
-      if (!settings.disableAutoApply && !hasRecentlyInteracted) setKnownBrightness();
+      if (!settings.disableAutoApply && !hasRecentlyInteracted) setKnownBrightness(false, false, 1, "sdr");
       if(settings.recreateTray) recreateTray();
       if(settings.recreateFlyout && !panelSize.visible) restartPanel();
 
@@ -5869,9 +5877,9 @@ function handleMetricsChange(type) {
     // This prevents overwriting brightness that was manually set before shutdown
     if (!settings.disableAutoApply && !hasRecentlyInteracted) {
       if (isStartupGracePeriod) {
-        setKnownBrightness(true); // useCurrentMonitors = true to preserve current brightness
+        setKnownBrightness(true, false, 1, "recommended"); // useCurrentMonitors = true, never auto-push > 750 nits
       } else {
-        setKnownBrightness();
+        setKnownBrightness(false, false, 1, "recommended"); // preserve <= 750 nits, never auto-re-push > 750 nits
       }
     }
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments

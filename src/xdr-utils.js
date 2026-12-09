@@ -7,7 +7,8 @@ const XDR_MIN_NITS = 80
 const XDR_SDR_MAX_NITS = 480
 const XDR_CONFIG_MIN_NITS = 520
 const XDR_CONFIG_MAX_NITS = 1000
-const XDR_DEFAULT_MAX_NITS = 1000
+const XDR_RECOMMENDED_MAX_NITS = 750
+const XDR_DEFAULT_MAX_NITS = XDR_RECOMMENDED_MAX_NITS
 
 // Piecewise linear slider mapping when XDR Brightness is enabled:
 //   0% .. 60%  ->  80 .. 480 nits (standard Windows HDR SDR range)
@@ -93,6 +94,7 @@ module.exports = {
     XDR_SDR_MAX_NITS,
     XDR_CONFIG_MIN_NITS,
     XDR_CONFIG_MAX_NITS,
+    XDR_RECOMMENDED_MAX_NITS,
     XDR_DEFAULT_MAX_NITS,
     XDR_SDR_BREAKPOINT_PERCENT,
     XDR_SAFE_DOWN_SLEW_NITS_PER_SEC,
