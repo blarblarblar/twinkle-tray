@@ -314,6 +314,11 @@ let ddcSafetyRetryPromise = false
 
 app.on('before-quit', () => {
   isAppQuitting = true
+  try {
+    if (typeof WindowUtils?.unwatchPersonalizeTheme === "function") {
+      WindowUtils.unwatchPersonalizeTheme()
+    }
+  } catch (e) { }
   if (monitorInventoryRecoveryTimer) {
     clearTimeout(monitorInventoryRecoveryTimer)
     monitorInventoryRecoveryTimer = false
@@ -2525,7 +2530,7 @@ function getSafeTaskbarEnvironment() {
   return null
 }
 
-function syncTrayIconSnapshot() {
+function syncTrayIconSnapshot(forceWrite = false) {
   try {
     if (typeof WindowUtils?.syncOwnNotifyIconSnapshot !== "function") {
       return 0
@@ -2539,7 +2544,8 @@ function syncTrayIconSnapshot() {
     })) {
       return 0
     }
-    const pngPath = getTrayIconPngPath()
+    const descriptor = getTrayIconDescriptor()
+    const pngPath = path.join(__dirname, descriptor.pngRelativePath)
     let pngBuffer = trayIconPngCache.get(pngPath)
     if (!pngBuffer) {
       if (!fs.existsSync(pngPath)) {
@@ -2548,14 +2554,18 @@ function syncTrayIconSnapshot() {
       pngBuffer = fs.readFileSync(pngPath)
       trayIconPngCache.set(pngPath, pngBuffer)
     }
-    return WindowUtils.syncOwnNotifyIconSnapshot(pngBuffer)
+    const updated = WindowUtils.syncOwnNotifyIconSnapshot(pngBuffer, Boolean(forceWrite))
+    if (updated > 0) {
+      console.log(`Synced NotifyIconSettings IconSnapshot (${descriptor.themeDir}/${descriptor.iconName}${forceWrite ? ", force" : ""})`)
+    }
+    return updated
   } catch (e) {
     debug.log("Couldn't sync NotifyIconSettings snapshot!", e)
     return 0
   }
 }
 
-function updateTrayIcon() {
+function updateTrayIcon(forceSnapshotWrite = false) {
   if (tray) {
     try {
       tray.setImage(getTrayIconPath())
@@ -2563,7 +2573,7 @@ function updateTrayIcon() {
       debug.log("Couldn't update tray icon!", e)
     }
   }
-  syncTrayIconSnapshot()
+  syncTrayIconSnapshot(forceSnapshotWrite)
 }
 
 function getAccentColors() {
@@ -5482,6 +5492,32 @@ function addEventListeners() {
   systemPreferences.on('color-changed', () => { if(!settings.disableThemeChanges) handleAccentChange(); })
   nativeTheme.on('updated', () => { if(!settings.disableThemeChanges) handleAccentChange(); })
 
+  // Electron's nativeTheme/color-changed events can miss rapid SystemUsesLightTheme flips
+  // (e.g. PowerToys Light Switch). Watch HKCU\...\Themes\Personalize directly via Win32.
+  if (typeof WindowUtils?.watchPersonalizeTheme === "function") {
+    try {
+      WindowUtils.watchPersonalizeTheme((themeUpdate) => {
+        if (settings.disableThemeChanges) return
+        const prevSysLight = lastTheme && typeof lastTheme === "object"
+          ? lastTheme.SystemUsesLightTheme
+          : undefined
+        if (themeUpdate && themeUpdate.SystemUsesLightTheme !== undefined) {
+          if (!lastTheme || typeof lastTheme !== "object") lastTheme = {}
+          lastTheme.SystemUsesLightTheme = themeUpdate.SystemUsesLightTheme
+        }
+        const themeFlipped = themeUpdate
+          && themeUpdate.SystemUsesLightTheme !== undefined
+          && prevSysLight !== themeUpdate.SystemUsesLightTheme
+        if (themeFlipped) {
+          console.log(`Event: personalizeThemeChanged (SystemUsesLightTheme=${themeUpdate.SystemUsesLightTheme})`)
+        }
+        handleAccentChange(Boolean(themeFlipped))
+      })
+    } catch (e) {
+      console.log("Couldn't start Personalize theme watcher", e)
+    }
+  }
+
   addDisplayChangeListener(() => { if(settings.useWin32Event) handleMonitorChange("win32") })
   screen.addListener("display-added", () => { if(settings.useElectronEvents) handleMonitorChange("display-added") })
   screen.addListener("display-removed", () => { if(settings.useElectronEvents) handleMonitorChange("display-removed") })
@@ -5495,36 +5531,60 @@ function addEventListeners() {
   lightSensor.start(settings.lightSensor, monitors, sendToAllWindows, updateBrightnessThrottle, writeSettings);
 }
 
+function refreshSystemUsesLightThemeFromRegistry() {
+  const prevSysLight = lastTheme && typeof lastTheme === "object"
+    ? lastTheme.SystemUsesLightTheme
+    : undefined
+  try {
+    const key = reg.openKey(reg.HKCU, 'Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', reg.Access.READ || reg.Access.ALL_ACCESS)
+    if (key) {
+      const sysLight = reg.getValue(key, null, 'SystemUsesLightTheme')
+      if (typeof reg.closeKey === "function") reg.closeKey(key)
+      if (sysLight !== undefined && sysLight !== null) {
+        if (!lastTheme || typeof lastTheme !== "object") lastTheme = {}
+        lastTheme.SystemUsesLightTheme = sysLight
+        return prevSysLight !== sysLight
+      }
+    }
+  } catch (e) { }
+  return false
+}
+
 let quickTrayThemeSyncTimeout = false
-function scheduleQuickTrayThemeSync() {
+let settleTrayThemeSyncTimeout = false
+let pendingTrayThemeSettle = false
+function scheduleQuickTrayThemeSync(forceSettle = false) {
+  if (forceSettle) pendingTrayThemeSettle = true
   if (quickTrayThemeSyncTimeout) clearTimeout(quickTrayThemeSyncTimeout)
   quickTrayThemeSyncTimeout = setTimeout(() => {
     quickTrayThemeSyncTimeout = false
-    try {
-      const key = reg.openKey(reg.HKCU, 'Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', reg.Access.READ || reg.Access.ALL_ACCESS)
-      if (key) {
-        const sysLight = reg.getValue(key, null, 'SystemUsesLightTheme')
-        if (typeof reg.closeKey === "function") reg.closeKey(key)
-        if (sysLight !== undefined && sysLight !== null) {
-          if (!lastTheme || typeof lastTheme !== "object") lastTheme = {}
-          lastTheme.SystemUsesLightTheme = sysLight
-        }
-      }
-    } catch (e) { }
-    updateTrayIcon()
-  }, 150)
+    const shouldSettle = pendingTrayThemeSettle
+    pendingTrayThemeSettle = false
+    const changed = refreshSystemUsesLightThemeFromRegistry()
+    updateTrayIcon(false)
+    if (changed || shouldSettle) {
+      if (settleTrayThemeSyncTimeout) clearTimeout(settleTrayThemeSyncTimeout)
+      settleTrayThemeSyncTimeout = setTimeout(() => {
+        settleTrayThemeSyncTimeout = false
+        refreshSystemUsesLightThemeFromRegistry()
+        // Force one post-transition IconSnapshot write after third-party menu bars
+        // (e.g. Muelle) finish rebuilding their Dark/Light backdrop.
+        updateTrayIcon(true)
+      }, 800)
+    }
+  }, 100)
 }
 
 let handleAccentChangeTimeout = false
-function handleAccentChange() {
-  scheduleQuickTrayThemeSync()
+function handleAccentChange(themeFlipped = false) {
+  scheduleQuickTrayThemeSync(themeFlipped)
   if (handleAccentChangeTimeout) clearTimeout(handleAccentChangeTimeout);
   handleAccentChangeTimeout = setTimeout(async () => {
     console.log("Event: handleAccentChange");
     sendToAllWindows('update-colors', getAccentColors())
     await getThemeRegistry()
     setTimeout(sendMicaWallpaper, 100)
-    updateTrayIcon()
+    updateTrayIcon(false)
     handleAccentChangeTimeout = false
   }, 2000)
 }
