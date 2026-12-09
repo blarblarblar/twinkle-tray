@@ -1,9 +1,24 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <napi.h>
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <objbase.h>
+#include <tlhelp32.h>
+#include <winnetwk.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <cwctype>
 #include <limits>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
 bool GetWindowHandle(const Napi::Value& value, HWND* handle)
 {
@@ -150,6 +165,436 @@ Napi::Number GetWinLong(const Napi::CallbackInfo& info)
     return Napi::Number::New(info.Env(), static_cast<double>(result));
 }
 
+namespace {
+
+constexpr wchar_t kNotifyIconSettingsPath[] = L"Control Panel\\NotifyIconSettings";
+std::mutex g_notifyIconCacheMutex;
+std::vector<std::wstring> g_cachedNotifyIconSubKeys;
+
+std::wstring Utf8ToWide(const std::string& input)
+{
+    if (input.empty()) {
+        return std::wstring();
+    }
+    int needed = MultiByteToWideChar(
+      CP_UTF8, 0, input.data(), static_cast<int>(input.size()), nullptr, 0);
+    if (needed <= 0) {
+        return std::wstring();
+    }
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(
+      CP_UTF8, 0, input.data(), static_cast<int>(input.size()), &wide[0], needed);
+    return wide;
+}
+
+std::wstring TrimWide(const std::wstring& s)
+{
+    size_t start = 0;
+    while (start < s.size() && std::iswspace(s[start])) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::iswspace(s[end - 1])) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+std::wstring ToLowerWide(std::wstring s)
+{
+    if (!s.empty()) {
+        CharLowerBuffW(&s[0], static_cast<DWORD>(s.size()));
+    }
+    return s;
+}
+
+bool TryGetKnownFolderPath(const std::wstring& guidBraceStr, std::wstring* outPath)
+{
+    GUID folderGuid = {};
+    if (FAILED(CLSIDFromString(guidBraceStr.c_str(), &folderGuid))) {
+        return false;
+    }
+    PWSTR knownPath = nullptr;
+    HRESULT hr = SHGetKnownFolderPath(folderGuid, 0, nullptr, &knownPath);
+    if (FAILED(hr) || knownPath == nullptr) {
+        if (knownPath != nullptr) {
+            CoTaskMemFree(knownPath);
+        }
+        return false;
+    }
+    *outPath = knownPath;
+    CoTaskMemFree(knownPath);
+    return !outPath->empty();
+}
+
+std::wstring NormalizeExecutablePathW(const std::wstring& rawPath)
+{
+    std::wstring p = TrimWide(rawPath);
+    if (p.empty()) {
+        return std::wstring();
+    }
+
+    // Expand Known Folder GUID prefix used by Windows NotifyIconSettings
+    // (e.g. "{6D809377-6EF0-444B-8674-C32931083F5C}\App\foo.exe").
+    if (p.front() == L'{') {
+        size_t closeIdx = p.find(L'}');
+        if (closeIdx != std::wstring::npos && closeIdx > 1) {
+            std::wstring guidToken = p.substr(0, closeIdx + 1);
+            std::wstring knownFolder;
+            if (TryGetKnownFolderPath(guidToken, &knownFolder)) {
+                std::wstring tail = p.substr(closeIdx + 1);
+                while (!tail.empty() && (tail.front() == L'\\' || tail.front() == L'/')) {
+                    tail.erase(tail.begin());
+                }
+                while (!knownFolder.empty()
+                       && (knownFolder.back() == L'\\' || knownFolder.back() == L'/')) {
+                    knownFolder.pop_back();
+                }
+                p = tail.empty() ? knownFolder : (knownFolder + L"\\" + tail);
+            }
+        }
+    }
+
+    std::replace(p.begin(), p.end(), L'/', L'\\');
+
+    std::wstring lowerPrefix = ToLowerWide(p.substr(0, std::min<size_t>(8, p.size())));
+    if (lowerPrefix.rfind(L"\\\\?\\unc\\", 0) == 0) {
+        p = L"\\\\" + p.substr(8);
+    } else if (p.rfind(L"\\\\?\\", 0) == 0 || p.rfind(L"\\??\\", 0) == 0) {
+        p = p.substr(4);
+    }
+
+    return ToLowerWide(p);
+}
+
+std::wstring GetSelfExecutablePathW()
+{
+    DWORD capacity = 512;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        std::wstring buf(capacity, L'\0');
+        DWORD len = GetModuleFileNameW(nullptr, &buf[0], capacity);
+        if (len == 0) {
+            return std::wstring();
+        }
+        if (len < capacity - 1) {
+            buf.resize(len);
+            return buf;
+        }
+        capacity *= 2;
+    }
+    return std::wstring();
+}
+
+std::wstring TryResolveMappedDriveToUncW(const std::wstring& fullPath)
+{
+    if (fullPath.size() < 2 || fullPath[1] != L':' || !std::iswalpha(fullPath[0])) {
+        return std::wstring();
+    }
+    std::wstring drive = fullPath.substr(0, 2);
+    DWORD capacity = 512;
+    std::wstring remoteBuf(capacity, L'\0');
+    DWORD res = WNetGetConnectionW(drive.c_str(), &remoteBuf[0], &capacity);
+    if (res == ERROR_MORE_DATA && capacity > 0 && capacity < 32768) {
+        remoteBuf.assign(capacity, L'\0');
+        res = WNetGetConnectionW(drive.c_str(), &remoteBuf[0], &capacity);
+    }
+    if (res != NO_ERROR) {
+        return std::wstring();
+    }
+    size_t nulPos = remoteBuf.find(L'\0');
+    if (nulPos != std::wstring::npos) {
+        remoteBuf.resize(nulPos);
+    }
+    while (!remoteBuf.empty() && remoteBuf.back() == L'\\') {
+        remoteBuf.pop_back();
+    }
+    if (remoteBuf.empty()) {
+        return std::wstring();
+    }
+    std::wstring remainder = fullPath.substr(2);
+    while (!remainder.empty() && remainder.front() == L'\\') {
+        remainder.erase(remainder.begin());
+    }
+    return remainder.empty() ? remoteBuf : (remoteBuf + L"\\" + remainder);
+}
+
+std::unordered_set<std::wstring> BuildSelfPathCandidatesW(const std::wstring& processPath)
+{
+    std::unordered_set<std::wstring> candidates;
+    std::wstring direct = NormalizeExecutablePathW(processPath);
+    if (!direct.empty()) {
+        candidates.insert(direct);
+    }
+
+    DWORD needed = GetFullPathNameW(processPath.c_str(), 0, nullptr, nullptr);
+    if (needed > 0) {
+        std::wstring full(needed, L'\0');
+        DWORD written = GetFullPathNameW(processPath.c_str(), needed, &full[0], nullptr);
+        if (written > 0 && written < needed) {
+            full.resize(written);
+            std::wstring normFull = NormalizeExecutablePathW(full);
+            if (!normFull.empty()) {
+                candidates.insert(normFull);
+            }
+            std::wstring unc = TryResolveMappedDriveToUncW(full);
+            if (!unc.empty()) {
+                std::wstring normUnc = NormalizeExecutablePathW(unc);
+                if (!normUnc.empty()) {
+                    candidates.insert(normUnc);
+                }
+            }
+        }
+    }
+    return candidates;
+}
+
+bool ReadRegStringValue(HKEY key, const wchar_t* valueName, std::wstring* out)
+{
+    DWORD type = 0;
+    DWORD byteLen = 0;
+    LONG res = RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &byteLen);
+    if (res != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || byteLen < sizeof(wchar_t)) {
+        return false;
+    }
+    std::wstring buf(byteLen / sizeof(wchar_t), L'\0');
+    res = RegQueryValueExW(
+      key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&buf[0]), &byteLen);
+    if (res != ERROR_SUCCESS) {
+        return false;
+    }
+    size_t nulPos = buf.find(L'\0');
+    if (nulPos != std::wstring::npos) {
+        buf.resize(nulPos);
+    }
+    *out = std::move(buf);
+    return !out->empty();
+}
+
+bool IconSnapshotEquals(HKEY key, const uint8_t* data, size_t len)
+{
+    DWORD type = 0;
+    DWORD byteLen = 0;
+    LONG res = RegQueryValueExW(key, L"IconSnapshot", nullptr, &type, nullptr, &byteLen);
+    if (res != ERROR_SUCCESS || type != REG_BINARY || byteLen != len) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+    std::vector<uint8_t> existing(len);
+    res = RegQueryValueExW(key, L"IconSnapshot", nullptr, &type, existing.data(), &byteLen);
+    if (res != ERROR_SUCCESS || byteLen != len) {
+        return false;
+    }
+    return std::memcmp(existing.data(), data, len) == 0;
+}
+
+bool WriteIconSnapshotValue(const std::wstring& subKeyName, const uint8_t* data, size_t len)
+{
+    std::wstring fullSubKey = std::wstring(kNotifyIconSettingsPath) + L"\\" + subKeyName;
+    HKEY writeKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, fullSubKey.c_str(), 0, KEY_SET_VALUE, &writeKey)
+        != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG res = RegSetValueExW(
+      writeKey, L"IconSnapshot", 0, REG_BINARY, data, static_cast<DWORD>(len));
+    RegCloseKey(writeKey);
+    return res == ERROR_SUCCESS;
+}
+
+std::string DetectRestrictedTrayHostName()
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == nullptr || snap == INVALID_HANDLE_VALUE) {
+        return std::string();
+    }
+
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(PROCESSENTRY32W);
+    std::string detected;
+    if (Process32FirstW(snap, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, L"muelle.exe") == 0) {
+                detected = "Muelle";
+                break;
+            }
+            if (_wcsicmp(entry.szExeFile, L"mydockfinder.exe") == 0
+                || _wcsicmp(entry.szExeFile, L"dock_64.exe") == 0) {
+                detected = "MyDockFinder";
+                break;
+            }
+        } while (Process32NextW(snap, &entry));
+    }
+    CloseHandle(snap);
+    return detected;
+}
+
+} // namespace
+
+Napi::Object GetTaskbarEnvironment(const Napi::CallbackInfo& info)
+{
+    Napi::Env env = info.Env();
+    Napi::Object result = Napi::Object::New(env);
+
+    HWND trayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    bool isNativeVisible = (trayHwnd != nullptr && IsWindowVisible(trayHwnd) != FALSE);
+    result.Set("nativeTaskbarVisible", Napi::Boolean::New(env, isNativeVisible));
+
+    APPBARDATA abd = {};
+    abd.cbSize = sizeof(APPBARDATA);
+    abd.hWnd = trayHwnd;
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd) != 0) {
+        const char* edgeStr = "BOTTOM";
+        switch (abd.uEdge) {
+            case ABE_LEFT: edgeStr = "LEFT"; break;
+            case ABE_TOP: edgeStr = "TOP"; break;
+            case ABE_RIGHT: edgeStr = "RIGHT"; break;
+            default: edgeStr = "BOTTOM"; break;
+        }
+        result.Set("nativeEdge", Napi::String::New(env, edgeStr));
+        if (abd.rc.right > abd.rc.left && abd.rc.bottom > abd.rc.top) {
+            result.Set("nativeRect", RectToObj(env, abd.rc));
+        } else {
+            result.Set("nativeRect", env.Null());
+        }
+    } else {
+        result.Set("nativeEdge", env.Null());
+        result.Set("nativeRect", env.Null());
+    }
+
+    std::string hostName = DetectRestrictedTrayHostName();
+    if (!hostName.empty()) {
+        result.Set("detectedHostName", Napi::String::New(env, hostName));
+        result.Set("isRestrictedTrayHost", Napi::Boolean::New(env, true));
+    } else {
+        result.Set("detectedHostName", env.Null());
+        result.Set("isRestrictedTrayHost", Napi::Boolean::New(env, false));
+    }
+
+    return result;
+}
+
+Napi::Number SyncOwnNotifyIconSnapshot(const Napi::CallbackInfo& info)
+{
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsBuffer()) {
+        return Napi::Number::New(env, 0);
+    }
+
+    Napi::Buffer<uint8_t> buf = info[0].As<Napi::Buffer<uint8_t>>();
+    const uint8_t* data = buf.Data();
+    const size_t len = buf.Length();
+    if (data == nullptr || len < 8 || len > (1024 * 1024)) {
+        return Napi::Number::New(env, 0);
+    }
+
+    bool hasOverride = (info.Length() >= 2 && info[1].IsString() && !info[1].As<Napi::String>().Utf8Value().empty());
+    bool useCache = !hasOverride;
+
+    if (useCache) {
+        std::vector<std::wstring> cached;
+        {
+            std::lock_guard<std::mutex> lock(g_notifyIconCacheMutex);
+            cached = g_cachedNotifyIconSubKeys;
+        }
+        if (!cached.empty()) {
+            bool cacheStillValid = false;
+            int fastUpdated = 0;
+            for (const auto& subKeyName : cached) {
+                std::wstring fullSubKey = std::wstring(kNotifyIconSettingsPath) + L"\\" + subKeyName;
+                HKEY readKey = nullptr;
+                if (RegOpenKeyExW(HKEY_CURRENT_USER, fullSubKey.c_str(), 0, KEY_QUERY_VALUE, &readKey)
+                    != ERROR_SUCCESS) {
+                    continue;
+                }
+                cacheStillValid = true;
+                bool same = IconSnapshotEquals(readKey, data, len);
+                RegCloseKey(readKey);
+                if (!same && WriteIconSnapshotValue(subKeyName, data, len)) {
+                    ++fastUpdated;
+                }
+            }
+            if (cacheStillValid) {
+                return Napi::Number::New(env, fastUpdated);
+            }
+        }
+    }
+
+    std::wstring selfPath = hasOverride
+      ? Utf8ToWide(info[1].As<Napi::String>().Utf8Value())
+      : GetSelfExecutablePathW();
+    if (selfPath.empty()) {
+        return Napi::Number::New(env, 0);
+    }
+
+    auto candidates = BuildSelfPathCandidatesW(selfPath);
+    if (candidates.empty()) {
+        return Napi::Number::New(env, 0);
+    }
+
+    HKEY rootKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      kNotifyIconSettingsPath,
+                      0,
+                      KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+                      &rootKey)
+        != ERROR_SUCCESS) {
+        return Napi::Number::New(env, 0);
+    }
+
+    std::vector<std::wstring> discovered;
+    int updated = 0;
+    wchar_t subKeyBuf[256];
+    for (DWORD idx = 0;; ++idx) {
+        DWORD nameLen = static_cast<DWORD>(sizeof(subKeyBuf) / sizeof(subKeyBuf[0]));
+        LONG enumRes = RegEnumKeyExW(
+          rootKey, idx, subKeyBuf, &nameLen, nullptr, nullptr, nullptr, nullptr);
+        if (enumRes == ERROR_NO_MORE_ITEMS) {
+            break;
+        }
+        if (enumRes != ERROR_SUCCESS) {
+            continue;
+        }
+
+        std::wstring subKeyName(subKeyBuf, nameLen);
+        HKEY readKey = nullptr;
+        if (RegOpenKeyExW(rootKey, subKeyName.c_str(), 0, KEY_QUERY_VALUE, &readKey)
+            != ERROR_SUCCESS) {
+            continue;
+        }
+
+        std::wstring rawExe;
+        bool hasExe = ReadRegStringValue(readKey, L"ExecutablePath", &rawExe);
+        bool sameSnapshot = false;
+        bool matchesSelf = false;
+        if (hasExe) {
+            std::wstring normalizedExe = NormalizeExecutablePathW(rawExe);
+            if (!normalizedExe.empty() && candidates.find(normalizedExe) != candidates.end()) {
+                matchesSelf = true;
+                sameSnapshot = IconSnapshotEquals(readKey, data, len);
+            }
+        }
+        RegCloseKey(readKey);
+
+        if (!matchesSelf) {
+            continue;
+        }
+        discovered.push_back(subKeyName);
+        if (!sameSnapshot && WriteIconSnapshotValue(subKeyName, data, len)) {
+            ++updated;
+        }
+    }
+    RegCloseKey(rootKey);
+
+    if (useCache && !discovered.empty()) {
+        std::lock_guard<std::mutex> lock(g_notifyIconCacheMutex);
+        g_cachedNotifyIconSubKeys = std::move(discovered);
+    }
+
+    return Napi::Number::New(env, updated);
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports)
 {
     exports.Set("setWindowPos", Napi::Function::New(env, SetWindowPosition));
@@ -159,6 +604,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     exports.Set("setForegroundWindow", Napi::Function::New(env, SetForegroundWin));
     exports.Set("getWindowLong", Napi::Function::New(env, GetWinLong));
     exports.Set("getWindowFullscreen", Napi::Function::New(env, GetWindowFullscreen));
+    exports.Set("getTaskbarEnvironment", Napi::Function::New(env, GetTaskbarEnvironment));
+    exports.Set("syncOwnNotifyIconSnapshot", Napi::Function::New(env, SyncOwnNotifyIconSnapshot));
     return exports;
 }
 

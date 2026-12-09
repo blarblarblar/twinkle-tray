@@ -20,7 +20,9 @@ module.exports = {
         setForegroundWindow: WindowUtils.setForegroundWindow,
         getForegroundWindow: WindowUtils.getForegroundWindow,
         getWindowLong: WindowUtils.getWindowLong,
-        getWindowFullscreen: WindowUtils.getWindowFullscreen
+        getWindowFullscreen: WindowUtils.getWindowFullscreen,
+        getTaskbarEnvironment: WindowUtils.getTaskbarEnvironment,
+        syncOwnNotifyIconSnapshot: WindowUtils.syncOwnNotifyIconSnapshot
     },
     PowerEvents: {
         registerPowerSettingNotifications: PowerEvents.registerPowerSettingNotifications,

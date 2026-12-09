@@ -22,6 +22,7 @@
       "include_dirs": [
         "<!@(node -p \"require('node-addon-api').include\")"
       ],
+      "libraries": [ "shell32.lib", "advapi32.lib", "ole32.lib", "mpr.lib", "user32.lib" ],
       'msvs_settings': {
         'VCCLCompilerTool': { "ExceptionHandling": 1 }
       },
