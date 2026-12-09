@@ -83,6 +83,12 @@ const { VerticalRefreshRateContext, addDisplayChangeListener } = require("win32-
 const refreshCtx = new VerticalRefreshRateContext();
 
 const {WindowUtils, BrightnessKeys, MediaStatus, PowerEvents, AppStartup, DisplayBrightness} = require("tt-windows-utils")
+const {
+  isRestrictedTrayHostEnvironment,
+  resolveTaskbarLayout,
+  computePanelBounds,
+  resolveTrayIconDescriptor
+} = require("./muelle-utils")
 const setWindowPos = () => { }
 const AccentColors = require("windows-accent-colors")
 const Acrylic = require("acrylic")
@@ -1400,9 +1406,7 @@ function processSettings(newSettings = {}, sendUpdate = true) {
     }
 
     if (newSettings.icon !== undefined) {
-      if (tray) {
-        tray.setImage(getTrayIconPath())
-      }
+      updateTrayIcon()
     }
 
     if (newSettings.checkForUpdates !== undefined) {
@@ -2459,9 +2463,7 @@ async function getThemeRegistry() {
   // Send it off!
   sendToAllWindows('theme-settings', themeSettings)
   lastTheme = themeSettings
-  if (tray) {
-    tray.setImage(getTrayIconPath())
-  }
+  updateTrayIcon()
 
   // Taskbar position
   // For use only if auto-hide is on
@@ -2488,13 +2490,80 @@ async function getThemeRegistry() {
   return true
 }
 
+function getTrayIconDescriptor() {
+  const systemUsesLightTheme = lastTheme && lastTheme.SystemUsesLightTheme !== undefined
+    ? lastTheme.SystemUsesLightTheme
+    : undefined
+  let shouldUseDarkColors = true
+  try {
+    shouldUseDarkColors = nativeTheme.shouldUseDarkColors
+  } catch (e) { }
+  return resolveTrayIconDescriptor({
+    settingsIcon: settings.icon,
+    systemUsesLightTheme,
+    shouldUseDarkColors
+  })
+}
+
 function getTrayIconPath() {
-  const themeDir = (lastTheme && lastTheme.SystemUsesLightTheme ? 'light' : 'dark')
-  let icon = "icon";
-  if (settings.icon === "mdl2" || settings.icon === "fluent") {
-    icon = settings.icon
+  return path.join(__dirname, getTrayIconDescriptor().icoRelativePath)
+}
+
+function getTrayIconPngPath() {
+  return path.join(__dirname, getTrayIconDescriptor().pngRelativePath)
+}
+
+const trayIconPngCache = new Map()
+function getSafeTaskbarEnvironment() {
+  try {
+    if (typeof WindowUtils?.getTaskbarEnvironment === "function") {
+      return WindowUtils.getTaskbarEnvironment()
+    }
+  } catch (e) {
+    console.log("Couldn't query taskbar environment", e)
   }
-  return path.join(__dirname, `assets/tray-icons/${themeDir}/${icon}.ico`)
+  return null
+}
+
+function syncTrayIconSnapshot() {
+  try {
+    if (typeof WindowUtils?.syncOwnNotifyIconSnapshot !== "function") {
+      return 0
+    }
+    const taskbarEnv = getSafeTaskbarEnvironment()
+    const primary = screen.getPrimaryDisplay()
+    if (!isRestrictedTrayHostEnvironment({
+      taskbarEnv,
+      bounds: primary?.bounds,
+      workArea: primary?.workArea
+    })) {
+      return 0
+    }
+    const pngPath = getTrayIconPngPath()
+    let pngBuffer = trayIconPngCache.get(pngPath)
+    if (!pngBuffer) {
+      if (!fs.existsSync(pngPath)) {
+        return 0
+      }
+      pngBuffer = fs.readFileSync(pngPath)
+      trayIconPngCache.set(pngPath, pngBuffer)
+    }
+    return WindowUtils.syncOwnNotifyIconSnapshot(pngBuffer)
+  } catch (e) {
+    debug.log("Couldn't sync NotifyIconSettings snapshot!", e)
+    return 0
+  }
+}
+
+function updateTrayIcon() {
+  if (tray) {
+    try {
+      tray.setImage(getTrayIconPath())
+    } catch (e) {
+      debug.log("Couldn't update tray icon!", e)
+    }
+  }
+  syncTrayIconSnapshot()
 }
 
 function getAccentColors() {
@@ -4206,8 +4275,16 @@ function restartPanel(show = false) {
   restartingPanel = false
 }
 
-function getPrimaryDisplay() {
+function getPrimaryDisplay(anchorPoint = null) {
   let displays = screen.getAllDisplays()
+
+  if (anchorPoint && Number.isFinite(anchorPoint.x) && Number.isFinite(anchorPoint.y)) {
+    try {
+      const nearest = screen.getDisplayNearestPoint(anchorPoint)
+      if (nearest) return nearest
+    } catch (e) { }
+  }
+
   // Use coordinate (0,0) to choose the primary display.
   let primaryDisplay = displays.find((display) => {
     return display.bounds.x == 0 && display.bounds.y == 0
@@ -4221,10 +4298,13 @@ function getPrimaryDisplay() {
   if (tray) {
     try {
       let trayBounds = tray.getBounds()
-      let foundDisplay = displays.find(d => {
-        return (trayBounds.x >= d.bounds.x && trayBounds.x <= d.bounds.x + d.bounds.width && trayBounds.y >= d.bounds.y && trayBounds.y <= d.bounds.y + d.bounds.height)
-      })
-      if (foundDisplay) primaryDisplay = foundDisplay;
+      // Ignore empty (0,0,0,0) rects returned when a third-party shell hides Shell_TrayWnd
+      if (trayBounds && (trayBounds.width > 0 || trayBounds.height > 0)) {
+        let foundDisplay = displays.find(d => {
+          return (trayBounds.x >= d.bounds.x && trayBounds.x <= d.bounds.x + d.bounds.width && trayBounds.y >= d.bounds.y && trayBounds.y <= d.bounds.y + d.bounds.height)
+        })
+        if (foundDisplay) primaryDisplay = foundDisplay;
+      }
     } catch (e) { }
   }
   return primaryDisplay
@@ -4236,7 +4316,8 @@ let detectedTaskbarPos = false
 let detectedTaskbarHeight = false
 let detectedTaskbarHide = false
 let canReposition = true
-function repositionPanel() {
+let activePanelAnchorCursor = null
+function repositionPanel(anchorPoint = activePanelAnchorCursor) {
   try {
 
     if (!canReposition) {
@@ -4246,94 +4327,33 @@ function repositionPanel() {
       })
       return false
     }
-    let primaryDisplay = getPrimaryDisplay()
-
-    const taskbarPosition = () => {
-      let primaryDisplay = getPrimaryDisplay()
-
-      const bounds = primaryDisplay.bounds
-      const workArea = primaryDisplay.workArea
-      let gap = 0
-      let position = "BOTTOM"
-      if (bounds.x < workArea.x) {
-        position = "LEFT"
-        gap = bounds.width - workArea.width
-      } else if (bounds.y < workArea.y) {
-        position = "TOP"
-        gap = bounds.height - workArea.height
-      } else if (bounds.width > workArea.width) {
-        position = "RIGHT"
-        gap = bounds.width - workArea.width
-      } else {
-        position = "BOTTOM"
-        gap = bounds.height - workArea.height
-      }
-
-      // Use taskbar position from registry if auto-hide is on
-      if (detectedTaskbarHide) {
-        position = detectedTaskbarPos
-        if (position === "TOP" || position === "BOTTOM") {
-          gap = detectedTaskbarHeight
-        }
-      }
-
-      if (typeof settings.overrideTaskbarPosition === "string") {
-        const pos = settings.overrideTaskbarPosition.toUpperCase()
-        if (pos === "BOTTOM" || pos === "TOP" || pos === "LEFT" || pos === "RIGHT") {
-          position = pos
-        }
-      }
-
-      if (typeof settings.overrideTaskbarGap === "number") {
-        gap = settings.overrideTaskbarGap
-        console.log(gap)
-      }
-
-      return { position, gap }
-    }
-
-    const taskbar = taskbarPosition()
+    let primaryDisplay = getPrimaryDisplay(anchorPoint)
+    const taskbarEnv = getSafeTaskbarEnvironment()
+    const taskbar = resolveTaskbarLayout({
+      bounds: primaryDisplay.bounds,
+      workArea: primaryDisplay.workArea,
+      detectedTaskbarPos,
+      detectedTaskbarHeight,
+      detectedTaskbarHide,
+      taskbarEnv,
+      overrideTaskbarPosition: settings.overrideTaskbarPosition,
+      overrideTaskbarGap: settings.overrideTaskbarGap,
+      cursorPoint: anchorPoint
+    })
     panelSize.taskbar = taskbar
-    sendToAllWindows('taskbar', taskbar)
+    sendToAllWindows('taskbar', { position: taskbar.position, gap: taskbar.gap })
 
     if (mainWindow && !isAnimatingPanel) {
-      // Check if taskbar is actually taking up space on the primary display.
-      // This handles per-monitor auto-hide mods (e.g., Windhawk) where the global
-      // auto-hide registry setting doesn't reflect the actual state on each monitor.
-      const taskbarActuallyHidden = (taskbar.position === "BOTTOM" || taskbar.position === "TOP")
-        ? primaryDisplay.bounds.height === primaryDisplay.workArea.height
-        : primaryDisplay.bounds.width === primaryDisplay.workArea.width
-
-      if (taskbar.position == "LEFT") {
-        mainWindow.setBounds({
-          width: panelSize.width,
-          height: panelSize.height,
-          x: primaryDisplay.bounds.x + taskbar.gap,
-          y: primaryDisplay.bounds.y + primaryDisplay.workArea.height - panelSize.height
-        })
-      } else if (taskbar.position == "TOP") {
-        mainWindow.setBounds({
-          width: panelSize.width,
-          height: panelSize.height,
-          x: primaryDisplay.bounds.x + primaryDisplay.workArea.width - panelSize.width,
-          y: primaryDisplay.bounds.y + taskbar.gap
-        })
-      } else if (taskbarActuallyHidden && taskbar.position == "BOTTOM") {
-        // Edge case for auto-hide taskbar (taskbar is truly hidden, not taking up space)
-        mainWindow.setBounds({
-          width: panelSize.width,
-          height: panelSize.height,
-          x: primaryDisplay.bounds.x + primaryDisplay.workArea.width - panelSize.width,
-          y: primaryDisplay.bounds.y + primaryDisplay.workArea.height - panelSize.height - taskbar.gap
-        })
-      } else {
-        mainWindow.setBounds({
-          width: panelSize.width,
-          height: panelSize.height,
-          x: primaryDisplay.bounds.x + primaryDisplay.workArea.width - panelSize.width,
-          y: primaryDisplay.bounds.y + primaryDisplay.bounds.height - panelSize.height - taskbar.gap
-        })
-      }
+      const nextBounds = computePanelBounds({
+        bounds: primaryDisplay.bounds,
+        workArea: primaryDisplay.workArea,
+        panelWidth: panelSize.width,
+        panelHeight: panelSize.height,
+        taskbar,
+        cursorPoint: anchorPoint,
+        anchoredToTrayClick: Boolean(anchorPoint)
+      })
+      mainWindow.setBounds(nextBounds)
       panelSize.base = mainWindow.getBounds().y
     }
 
@@ -4517,14 +4537,8 @@ function showPanel(show = true, height = 300) {
       // No blur, or CSS Animation
       tryVibrancy(mainWindow, false)
       mainWindow.setBackgroundColor("#00000000")
-      if (panelSize.taskbar.position === "TOP") {
-        // Top
-        setWindowPos(mainWindowHandle, -2, panelSize.bounds.x * primaryDPI, ((panelSize.base) * primaryDPI), panelSize.bounds.width * primaryDPI, panelHeight, 0x0400)
-      } else {
-        // Bottom, left, right
-        mainWindow.show()
-        mainWindow.setBounds(panelSize.bounds)
-      }
+      mainWindow.show()
+      mainWindow.setBounds(panelSize.bounds)
     }
 
     setAlwaysOnTop(true)
@@ -4539,6 +4553,7 @@ function showPanel(show = true, height = 300) {
 
   } else {
     // Hide panel
+    activePanelAnchorCursor = null
     setAlwaysOnTop(false)
     panelSize.visible = false
     clearInterval(panelAnimationInterval)
@@ -4765,6 +4780,7 @@ app.on('quit', () => {
 //
 //
 
+let startupIconSnapshotTimer = null
 function createTray() {
   if (tray != null) return false;
 
@@ -4772,7 +4788,21 @@ function createTray() {
   tray = new Tray(getTrayIconPath())
   tray.setToolTip('Twinkle Tray' + (isDev ? " (Dev)" : ""))
   setTrayMenu()
-  tray.on("click", async () => toggleTray(true))
+  tray.on("click", async () => {
+    let clickPoint = null
+    try {
+      clickPoint = screen.getCursorScreenPoint()
+    } catch (e) { }
+    toggleTray(true, false, clickPoint)
+  })
+
+  // Keep NotifyIconSettings IconSnapshot in sync for proxy tray hosts (e.g. Muelle).
+  syncTrayIconSnapshot()
+  if (startupIconSnapshotTimer) clearTimeout(startupIconSnapshotTimer)
+  startupIconSnapshotTimer = setTimeout(() => {
+    startupIconSnapshotTimer = null
+    syncTrayIconSnapshot()
+  }, 1500)
 
   let lastMouseMove = Date.now()
   tray.on('mouse-move', async () => {
@@ -4969,12 +4999,14 @@ function quitApp() {
   app.quit()
 }
 
-const toggleTray = async (doRefresh = true, isOverlay = false) => {
+const toggleTray = async (doRefresh = true, isOverlay = false, anchorPoint = null) => {
 
   if (mainWindow == null) {
     createPanel(true)
     return false
   }
+
+  activePanelAnchorCursor = (!isOverlay && anchorPoint) ? anchorPoint : null
 
   if (isRefreshing) {
     //shouldShowPanel = true
@@ -5463,19 +5495,36 @@ function addEventListeners() {
   lightSensor.start(settings.lightSensor, monitors, sendToAllWindows, updateBrightnessThrottle, writeSettings);
 }
 
+let quickTrayThemeSyncTimeout = false
+function scheduleQuickTrayThemeSync() {
+  if (quickTrayThemeSyncTimeout) clearTimeout(quickTrayThemeSyncTimeout)
+  quickTrayThemeSyncTimeout = setTimeout(() => {
+    quickTrayThemeSyncTimeout = false
+    try {
+      const key = reg.openKey(reg.HKCU, 'Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize', reg.Access.READ || reg.Access.ALL_ACCESS)
+      if (key) {
+        const sysLight = reg.getValue(key, null, 'SystemUsesLightTheme')
+        if (typeof reg.closeKey === "function") reg.closeKey(key)
+        if (sysLight !== undefined && sysLight !== null) {
+          if (!lastTheme || typeof lastTheme !== "object") lastTheme = {}
+          lastTheme.SystemUsesLightTheme = sysLight
+        }
+      }
+    } catch (e) { }
+    updateTrayIcon()
+  }, 150)
+}
+
 let handleAccentChangeTimeout = false
 function handleAccentChange() {
+  scheduleQuickTrayThemeSync()
   if (handleAccentChangeTimeout) clearTimeout(handleAccentChangeTimeout);
   handleAccentChangeTimeout = setTimeout(async () => {
     console.log("Event: handleAccentChange");
     sendToAllWindows('update-colors', getAccentColors())
     await getThemeRegistry()
     setTimeout(sendMicaWallpaper, 100)
-    try {
-      tray.setImage(getTrayIconPath())
-    } catch (e) {
-      debug.log("Couldn't update tray icon!", e)
-    }
+    updateTrayIcon()
     handleAccentChangeTimeout = false
   }, 2000)
 }
