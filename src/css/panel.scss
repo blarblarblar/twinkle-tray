@@ -331,7 +331,8 @@ body[data-is-win11="false"] #root {
 
         }
 
-        .monitor-item .name-row .title {
+        .monitor-item .name-row .title,
+        .monitor-item .name-row .xdr-badge {
             display: none;
             position: absolute;
             top: 108px;
@@ -661,7 +662,7 @@ body[data-is-win11="true"] {
 
             .name-row {
                 width: 26px;
-                .title, .feature-power-icon {
+                .title, .feature-power-icon, .xdr-badge {
                     display: none;
                 }
             }
