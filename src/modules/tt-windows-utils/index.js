@@ -22,7 +22,9 @@ module.exports = {
         getWindowLong: WindowUtils.getWindowLong,
         getWindowFullscreen: WindowUtils.getWindowFullscreen,
         getTaskbarEnvironment: WindowUtils.getTaskbarEnvironment,
-        syncOwnNotifyIconSnapshot: WindowUtils.syncOwnNotifyIconSnapshot
+        syncOwnNotifyIconSnapshot: WindowUtils.syncOwnNotifyIconSnapshot,
+        watchPersonalizeTheme: WindowUtils.watchPersonalizeTheme,
+        unwatchPersonalizeTheme: WindowUtils.unwatchPersonalizeTheme
     },
     PowerEvents: {
         registerPowerSettingNotifications: PowerEvents.registerPowerSettingNotifications,

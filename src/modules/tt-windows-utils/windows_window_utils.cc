@@ -10,6 +10,7 @@
 #include <winnetwk.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,10 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+
+#ifndef REG_NOTIFY_THREAD_AGNOSTIC
+#define REG_NOTIFY_THREAD_AGNOSTIC 0x10000000L
+#endif
 
 bool GetWindowHandle(const Napi::Value& value, HWND* handle)
 {
@@ -489,7 +494,20 @@ Napi::Number SyncOwnNotifyIconSnapshot(const Napi::CallbackInfo& info)
         return Napi::Number::New(env, 0);
     }
 
-    bool hasOverride = (info.Length() >= 2 && info[1].IsString() && !info[1].As<Napi::String>().Utf8Value().empty());
+    bool hasOverride = false;
+    std::string overridePathUtf8;
+    bool forceWrite = false;
+    if (info.Length() >= 2) {
+        if (info[1].IsBoolean()) {
+            forceWrite = info[1].As<Napi::Boolean>().Value();
+        } else if (info[1].IsString()) {
+            overridePathUtf8 = info[1].As<Napi::String>().Utf8Value();
+            hasOverride = !overridePathUtf8.empty();
+        }
+    }
+    if (info.Length() >= 3 && info[2].IsBoolean()) {
+        forceWrite = info[2].As<Napi::Boolean>().Value();
+    }
     bool useCache = !hasOverride;
 
     if (useCache) {
@@ -509,7 +527,7 @@ Napi::Number SyncOwnNotifyIconSnapshot(const Napi::CallbackInfo& info)
                     continue;
                 }
                 cacheStillValid = true;
-                bool same = IconSnapshotEquals(readKey, data, len);
+                bool same = !forceWrite && IconSnapshotEquals(readKey, data, len);
                 RegCloseKey(readKey);
                 if (!same && WriteIconSnapshotValue(subKeyName, data, len)) {
                     ++fastUpdated;
@@ -522,7 +540,7 @@ Napi::Number SyncOwnNotifyIconSnapshot(const Napi::CallbackInfo& info)
     }
 
     std::wstring selfPath = hasOverride
-      ? Utf8ToWide(info[1].As<Napi::String>().Utf8Value())
+      ? Utf8ToWide(overridePathUtf8)
       : GetSelfExecutablePathW();
     if (selfPath.empty()) {
         return Napi::Number::New(env, 0);
@@ -572,7 +590,7 @@ Napi::Number SyncOwnNotifyIconSnapshot(const Napi::CallbackInfo& info)
             std::wstring normalizedExe = NormalizeExecutablePathW(rawExe);
             if (!normalizedExe.empty() && candidates.find(normalizedExe) != candidates.end()) {
                 matchesSelf = true;
-                sameSnapshot = IconSnapshotEquals(readKey, data, len);
+                sameSnapshot = !forceWrite && IconSnapshotEquals(readKey, data, len);
             }
         }
         RegCloseKey(readKey);
@@ -595,6 +613,172 @@ Napi::Number SyncOwnNotifyIconSnapshot(const Napi::CallbackInfo& info)
     return Napi::Number::New(env, updated);
 }
 
+namespace {
+
+constexpr wchar_t kPersonalizePath[] =
+  L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+struct PersonalizePayload {
+    int systemUsesLightTheme;
+    int appsUseLightTheme;
+};
+
+struct PersonalizeWatchState {
+    HKEY key = nullptr;
+    HANDLE event = nullptr;
+    HANDLE waitHandle = nullptr;
+    Napi::ThreadSafeFunction tsfn;
+    std::atomic<bool> stopping{ false };
+    std::mutex callbackMutex;
+};
+
+std::mutex g_personalizeWatchMutex;
+PersonalizeWatchState* g_personalizeWatch = nullptr;
+
+int ReadRegDwordOrDefault(HKEY key, const wchar_t* valueName, int defaultValue)
+{
+    DWORD type = 0;
+    DWORD value = 0;
+    DWORD byteLen = sizeof(DWORD);
+    LONG res = RegQueryValueExW(
+      key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &byteLen);
+    if (res == ERROR_SUCCESS && type == REG_DWORD && byteLen == sizeof(DWORD)) {
+        return static_cast<int>(value);
+    }
+    return defaultValue;
+}
+
+VOID CALLBACK OnPersonalizeRegistryChanged(PVOID lpParameter, BOOLEAN /*timerOrWaitFired*/)
+{
+    auto* state = static_cast<PersonalizeWatchState*>(lpParameter);
+    if (state == nullptr || state->stopping.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(state->callbackMutex);
+    if (state->stopping.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // Re-arm BEFORE reading so rapid back-to-back theme toggles never lose an edge.
+    RegNotifyChangeKeyValue(state->key,
+                            FALSE,
+                            REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
+                            state->event,
+                            TRUE);
+
+    auto* payload = new PersonalizePayload();
+    payload->systemUsesLightTheme = ReadRegDwordOrDefault(state->key, L"SystemUsesLightTheme", -1);
+    payload->appsUseLightTheme = ReadRegDwordOrDefault(state->key, L"AppsUseLightTheme", -1);
+
+    napi_status status = state->tsfn.NonBlockingCall(
+      payload, [](Napi::Env env, Napi::Function jsCallback, PersonalizePayload* data) {
+          Napi::Object obj = Napi::Object::New(env);
+          if (data->systemUsesLightTheme >= 0) {
+              obj.Set("SystemUsesLightTheme", Napi::Number::New(env, data->systemUsesLightTheme));
+          }
+          if (data->appsUseLightTheme >= 0) {
+              obj.Set("AppsUseLightTheme", Napi::Number::New(env, data->appsUseLightTheme));
+          }
+          delete data;
+          jsCallback.Call({ obj });
+      });
+    if (status != napi_ok) {
+        delete payload;
+    }
+}
+
+void StopPersonalizeWatcherLocked()
+{
+    PersonalizeWatchState* state = g_personalizeWatch;
+    g_personalizeWatch = nullptr;
+    if (state == nullptr) {
+        return;
+    }
+
+    state->stopping.store(true, std::memory_order_release);
+    if (state->waitHandle != nullptr) {
+        UnregisterWaitEx(state->waitHandle, INVALID_HANDLE_VALUE);
+        state->waitHandle = nullptr;
+    }
+    if (state->event != nullptr) {
+        CloseHandle(state->event);
+        state->event = nullptr;
+    }
+    if (state->key != nullptr) {
+        RegCloseKey(state->key);
+        state->key = nullptr;
+    }
+    state->tsfn.Release();
+    delete state;
+}
+
+} // namespace
+
+Napi::Boolean WatchPersonalizeTheme(const Napi::CallbackInfo& info)
+{
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsFunction()) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    std::lock_guard<std::mutex> lock(g_personalizeWatchMutex);
+    StopPersonalizeWatcherLocked();
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(
+          HKEY_CURRENT_USER, kPersonalizePath, 0, KEY_NOTIFY | KEY_QUERY_VALUE, &key)
+        != ERROR_SUCCESS) {
+        return Napi::Boolean::New(env, false);
+    }
+
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (event == nullptr) {
+        RegCloseKey(key);
+        return Napi::Boolean::New(env, false);
+    }
+
+    if (RegNotifyChangeKeyValue(key,
+                                FALSE,
+                                REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC,
+                                event,
+                                TRUE)
+        != ERROR_SUCCESS) {
+        CloseHandle(event);
+        RegCloseKey(key);
+        return Napi::Boolean::New(env, false);
+    }
+
+    auto* state = new PersonalizeWatchState();
+    state->key = key;
+    state->event = event;
+    state->tsfn = Napi::ThreadSafeFunction::New(
+      env, info[0].As<Napi::Function>(), "PersonalizeThemeWatcher", 0, 1);
+
+    if (!RegisterWaitForSingleObject(&state->waitHandle,
+                                     event,
+                                     OnPersonalizeRegistryChanged,
+                                     state,
+                                     INFINITE,
+                                     WT_EXECUTEDEFAULT)) {
+        state->tsfn.Release();
+        CloseHandle(event);
+        RegCloseKey(key);
+        delete state;
+        return Napi::Boolean::New(env, false);
+    }
+
+    g_personalizeWatch = state;
+    return Napi::Boolean::New(env, true);
+}
+
+Napi::Boolean UnwatchPersonalizeTheme(const Napi::CallbackInfo& info)
+{
+    std::lock_guard<std::mutex> lock(g_personalizeWatchMutex);
+    StopPersonalizeWatcherLocked();
+    return Napi::Boolean::New(info.Env(), true);
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports)
 {
     exports.Set("setWindowPos", Napi::Function::New(env, SetWindowPosition));
@@ -606,6 +790,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     exports.Set("getWindowFullscreen", Napi::Function::New(env, GetWindowFullscreen));
     exports.Set("getTaskbarEnvironment", Napi::Function::New(env, GetTaskbarEnvironment));
     exports.Set("syncOwnNotifyIconSnapshot", Napi::Function::New(env, SyncOwnNotifyIconSnapshot));
+    exports.Set("watchPersonalizeTheme", Napi::Function::New(env, WatchPersonalizeTheme));
+    exports.Set("unwatchPersonalizeTheme", Napi::Function::New(env, UnwatchPersonalizeTheme));
     return exports;
 }
 
