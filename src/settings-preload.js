@@ -243,6 +243,13 @@ ipc.on('mica-wallpaper', (event, wallpaper) => {
     }
 })
 
+ipc.on('reference-mode-status', (event, status) => {
+    window.referenceModeStatus = status || null
+    window.dispatchEvent(new CustomEvent('referenceModeStatusUpdated', {
+        detail: status || null
+    }))
+})
+
 // Request startup data
 window.addEventListener("DOMContentLoaded", () => {
     window.document.body.dataset.nativeMica = (getArgumentVars().useNativeMica ? "true" : "false")
@@ -299,6 +306,14 @@ window.versionTag = getArgumentVars().appVersionTag
 window.versionBuild = getArgumentVars().appBuild
 window.isAppX = (getArgumentVars().appName == "twinkle-tray-appx" ? true : false)
 window.settingsPath = getArgumentVars().settingsPath
+
+window.setReferenceMode = (monitor, index, uuid = null, name = "") => {
+    ipc.send("set-reference-mode", { monitor, index, uuid, name })
+}
+window.refreshReferenceModes = (monitor = null) => {
+    ipc.send("refresh-reference-modes", { monitor })
+}
+window.referenceModeStatus = null
 
 window.addEventListener("set-volume", e => {
     const { monitor, value } = e.detail

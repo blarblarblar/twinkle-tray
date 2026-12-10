@@ -162,7 +162,8 @@ export default class SettingsWindow extends PureComponent {
             addFeatureValue: "",
             addFeatureError: false,
             ddcSafetyStatus: false,
-            appleWinUsbMissing: []
+            appleWinUsbMissing: [],
+            referenceModeStatus: window.referenceModeStatus || null
         }
         this.numMonitors = 0
         this.downKeys = {}
@@ -225,11 +226,14 @@ export default class SettingsWindow extends PureComponent {
         window.requestDDCSafetyStatus()
         window.ipc.on('apple-winusb-status', this.recievedAppleWinUsbStatus)
         window.ipc.send('request-apple-winusb-status')
+        window.addEventListener("referenceModeStatusUpdated", this.recievedReferenceModeStatus)
+        window.ipc.send('request-reference-mode-status')
         window.reactReady = true
     }
 
     componentWillUnmount() {
         window.removeEventListener("nativeBrightnessKey", this.recievedNativeBrightnessKey)
+        window.removeEventListener("referenceModeStatusUpdated", this.recievedReferenceModeStatus)
         window.ipc.removeListener('apple-winusb-status', this.recievedAppleWinUsbStatus)
         window.ipc.send("set-native-hotkey-recording", false)
     }
@@ -891,6 +895,9 @@ export default class SettingsWindow extends PureComponent {
                             <br />{T.t("SETTINGS_MONITORS_DETAILS_MAX_BRIGHTNESS")}: <b>{(monitor.type !== "ddcci" && monitor.type !== "software" && monitor.type !== "studio-display" ? T.t("GENERIC_NOT_SUPPORTED") : brightnessMax)}</b>
                             <br />{T.t("SETTINGS_MONITORS_DETAILS_BRIGHTNESS_NORMALIZATION")}: <b>{(monitor.type == "none" ? T.t("GENERIC_NOT_SUPPORTED") : monitor.min + " - " + monitor.max)}</b>
                             <br />{T.t("SETTINGS_MONITORS_DETAILS_HDR")}: <b>{getHDRSummary(monitor, T)}</b>
+                            {monitor.referenceModes?.supported && monitor.referenceModes.activePreset?.name ? (
+                                <><br />{T.t("SETTINGS_REF_MODE_DETAIL_LABEL")}: <b>{monitor.referenceModes.activePreset.name}</b></>
+                            ) : null}
                         </p>
                     </div>
                 )
@@ -923,8 +930,29 @@ export default class SettingsWindow extends PureComponent {
             } else {
                 return Object.values(this.state.monitors).map((monitor, index) => {
                     const features = this.state?.rawSettings.monitorFeatures[monitor.hwid[1]]
+                    const flyoutRefModeEnabled = this.state?.rawSettings?.appleReferenceModeFlyout?.[monitor.key] !== false
+                    const pauseLightSensorInLockedReferenceMode = this.state?.rawSettings?.pauseLightSensorInLockedReferenceMode !== false
                     return (
-                        <MonitorFeatures key={monitor.key} name={getMonitorName(monitor, this.state.names)} monitor={monitor} monitorFeatures={features} toggleFeature={this.toggleFeature} T={T} onChange={onChange} onAddFeature={() => {
+                        <MonitorFeatures
+                            key={monitor.key}
+                            name={getMonitorName(monitor, this.state.names)}
+                            monitor={monitor}
+                            monitorFeatures={features}
+                            toggleFeature={this.toggleFeature}
+                            T={T}
+                            onChange={onChange}
+                            referenceModeStatus={this.state.referenceModeStatus}
+                            flyoutRefModeEnabled={flyoutRefModeEnabled}
+                            pauseLightSensorInLockedReferenceMode={pauseLightSensorInLockedReferenceMode}
+                            onToggleFlyoutRefMode={(mon, checked) => {
+                                const appleReferenceModeFlyout = Object.assign({}, this.state.rawSettings?.appleReferenceModeFlyout)
+                                appleReferenceModeFlyout[mon.key] = checked
+                                this.setSetting("appleReferenceModeFlyout", appleReferenceModeFlyout)
+                            }}
+                            onTogglePauseAlsLocked={(checked) => {
+                                this.setSetting("pauseLightSensorInLockedReferenceMode", checked)
+                            }}
+                            onAddFeature={() => {
                             this.setState({
                                 showAddFeatureOverlay: true,
                                 addFeatureMonitor: monitor.hwid[1],
@@ -1389,6 +1417,10 @@ export default class SettingsWindow extends PureComponent {
 
     recievedAppleWinUsbStatus = (e, missing) => {
         this.setState({ appleWinUsbMissing: Array.isArray(missing) ? missing : [] })
+    }
+
+    recievedReferenceModeStatus = (e) => {
+        this.setState({ referenceModeStatus: e.detail || null })
     }
 
 
@@ -2101,8 +2133,23 @@ function ActionItem(props) {
         } else if (action.type === "refresh") {
             return null
         } else {
+            const availableRefModePresets = []
+            const seenPresetKeys = new Set()
+            for (const monitor of Object.values(monitors || {})) {
+                if (!monitor?.referenceModes?.supported || !Array.isArray(monitor.referenceModes.presets)) continue
+                const targeted = action.allMonitors || action.monitors?.[monitor.id]
+                if (!targeted && Object.keys(action.monitors || {}).some(k => action.monitors[k])) continue
+                for (const preset of monitor.referenceModes.presets) {
+                    const pKey = preset.uuid || String(preset.index)
+                    if (seenPresetKeys.has(pKey)) continue
+                    seenPresetKeys.add(pKey)
+                    availableRefModePresets.push(preset)
+                }
+            }
+            const anyMonitorHasRefModes = Object.values(monitors || {}).some(m => m?.referenceModes?.supported)
+
             let selectBoxValue = action.target
-            if (!(selectBoxValue === "brightness" || selectBoxValue === "sdr" || selectBoxValue === "contrast" || selectBoxValue === "volume" || selectBoxValue === "powerState")) {
+            if (!(selectBoxValue === "brightness" || selectBoxValue === "sdr" || selectBoxValue === "contrast" || selectBoxValue === "volume" || selectBoxValue === "powerState" || selectBoxValue === "referenceMode")) {
                 selectBoxValue = "vcp"
             }
             const selectBox = (
@@ -2114,6 +2161,15 @@ function ActionItem(props) {
                             action.target = ""
                         } else {
                             action.target = value
+                            if (value === "referenceMode") {
+                                if (action.type === "offset") action.type = "set"
+                                const firstPresetKey = availableRefModePresets[0]?.uuid || String(availableRefModePresets[0]?.index ?? 0)
+                                if (action.type === "set" && !availableRefModePresets.some(p => p.uuid === action.value || String(p.index) === String(action.value))) {
+                                    action.value = firstPresetKey
+                                } else if (action.type === "cycle" && (!Array.isArray(action.values) || !action.values.length || !availableRefModePresets.some(p => p.uuid === action.values[0] || String(p.index) === String(action.values[0])))) {
+                                    action.values = [firstPresetKey]
+                                }
+                            }
                         }
                         props.onChange?.(action)
                     }}>
@@ -2122,11 +2178,46 @@ function ActionItem(props) {
                         <option value="volume">{T.t("PANEL_LABEL_VOLUME")}</option>
                         <option value="vcp">{T.t("SETTINGS_FEATURES_ADD_VCP")}</option>
                         <option value="sdr">{T.t("SETTINGS_FEATURES_SDR_BRIGHTNESS")}</option>
+                        {(anyMonitorHasRefModes || selectBoxValue === "referenceMode") ? (
+                            <option value="referenceMode">{T.t("SETTINGS_HOTKEY_TARGET_REF_MODE")}</option>
+                        ) : null}
                     </select>
                 </div>
             )
 
-            const singleValue = () => (
+            const renderPresetSelect = (currentVal, onSelect) => (
+                <select value={currentVal ?? ""} onChange={e => onSelect(e.target.value)}>
+                    {availableRefModePresets.length === 0 ? (
+                        <option value={currentVal ?? "0"}>{currentVal ?? "0"}</option>
+                    ) : availableRefModePresets.map(preset => {
+                        const optVal = preset.uuid || String(preset.index)
+                        return (
+                            <option key={optVal} value={optVal}>
+                                {preset.name}{preset.brightnessLocked && Number.isFinite(preset.defaultNits) ? ` (${Math.round(preset.defaultNits)} nits)` : ""}
+                            </option>
+                        )
+                    })}
+                </select>
+            )
+
+            const singleValue = () => {
+                if (selectBoxValue === "referenceMode") {
+                    if (action.type === "offset") {
+                        return (<div className="input-row"><p style={{ lineHeight: 1.3 }}>{T.t("SETTINGS_HOTKEY_REF_MODE_OFFSET_UNSUPPORTED")}</p></div>)
+                    }
+                    return (
+                        <div className="input-row hotkey-action-value">
+                            <div className="hotkey-value field">
+                                <label>{T.t("SETTINGS_REF_MODE_DETAIL_LABEL")}</label>
+                                {renderPresetSelect(action.value, (val) => {
+                                    action.value = val
+                                    props.onChange?.(action)
+                                })}
+                            </div>
+                        </div>
+                    )
+                }
+                return (
                 <div className="input-row hotkey-action-value">
                     <div className="hotkey-value field">
                         <label>{T.t("SETTINGS_HOTKEY_VALUE")}</label>
@@ -2137,21 +2228,27 @@ function ActionItem(props) {
                         }} />
                     </div>
                 </div>
-            )
+                )
+            }
 
             const listOfValues = () => (
                 <div className="input-row hotkey-action-values">
                     <div className="hotkey-values-list">
-                        <label>{T.t("SETTINGS_HOTKEY_VALUES")}</label>
+                        <label>{selectBoxValue === "referenceMode" ? T.t("SETTINGS_REF_MODE_TITLE") : T.t("SETTINGS_HOTKEY_VALUES")}</label>
                         {action.values?.map((value, idx2) => {
                             return (
                                 <div className="hotkey-value" key={idx2}>
-                                    <input type="number" min="-65535" max="65535" value={value ?? 0} placeholder={T.t("SETTINGS_HOTKEY_VALUE_PLACEHOLDER")}
-                                        onChange={e => {
-                                            const value = e.target.value
-                                            action.values[idx2] = value ?? 0
-                                            props.onChange?.(action)
-                                        }} />
+                                    {selectBoxValue === "referenceMode" ? renderPresetSelect(value, (val) => {
+                                        action.values[idx2] = val
+                                        props.onChange?.(action)
+                                    }) : (
+                                        <input type="number" min="-65535" max="65535" value={value ?? 0} placeholder={T.t("SETTINGS_HOTKEY_VALUE_PLACEHOLDER")}
+                                            onChange={e => {
+                                                const value = e.target.value
+                                                action.values[idx2] = value ?? 0
+                                                props.onChange?.(action)
+                                            }} />
+                                    )}
                                     {idx2 ? (
                                         <input type="button" className="button" onClick={() => {
                                             action.values.splice(idx2, 1)
@@ -2162,7 +2259,12 @@ function ActionItem(props) {
                             )
                         })}
                         <p><a className="button button-primary" onClick={() => {
-                            action.values.push([0])
+                            if (selectBoxValue === "referenceMode") {
+                                const nextDefault = availableRefModePresets[action.values.length % Math.max(1, availableRefModePresets.length)]
+                                action.values.push(nextDefault?.uuid || String(nextDefault?.index ?? 0))
+                            } else {
+                                action.values.push([0])
+                            }
                             props.onChange?.(action)
                         }}>+ {T.t("SETTINGS_HOTKEY_ADD_VALUE")}</a></p>
                     </div>

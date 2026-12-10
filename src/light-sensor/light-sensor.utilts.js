@@ -26,6 +26,17 @@ function getLightSensorBrightnessForMonitor(lux, monitor, monitorSetting, appSet
         return null;
     }
 
+    // Pause automatic brightness adjustments when an Apple Reference Mode locks
+    // hardware luminance in SDR mode (unless explicitly disabled in settings).
+    if (
+        monitor?.type === "studio-display" &&
+        monitor?.hdr !== "active" &&
+        monitor?.referenceModes?.activePreset?.brightnessLocked &&
+        appSettings?.pauseLightSensorInLockedReferenceMode !== false
+    ) {
+        return null;
+    }
+
     const rawPercent = getBrightnessFromLux(lux, minLux, maxLux);
     const xdrPrimary = Boolean(
         monitor?.hdr === "active" &&

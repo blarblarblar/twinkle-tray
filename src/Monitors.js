@@ -231,6 +231,10 @@ async function handleMonitorMessage(data) {
                 sensors,
                 requestId: data.requestId
             })
+        } else if (data.type === "setAppleReferenceMode") {
+            await handleSetAppleReferenceMode(data)
+        } else if (data.type === "refreshAppleReferenceModes") {
+            await handleRefreshAppleReferenceModes(data)
         } else if (data.type === "enrichMonitorCapabilities") {
             const results = await enrichMonitorCapabilities()
             if (results) lastRefresh = deepCopy(results)
@@ -737,8 +741,8 @@ async function readKnownBrightness({ readDDC = true, includeFeatures = false } =
         for (const monitorKey in monitors) {
             const monitor = monitors[monitorKey]
             if (monitor.type !== "studio-display") continue
-            // Windows HDR ignores USB HID brightness; avoid unnecessary USB traffic on PID 0x9243
-            if (monitor.hdr === "active") continue
+            // Windows HDR and locked Reference Modes ignore USB HID brightness; avoid unnecessary USB traffic
+            if (monitor.hdr === "active" || monitor.referenceModes?.activePreset?.brightnessLocked) continue
             try {
                 const display = monitorsAppleStudio[monitorKey]
                 if (!display) throw new Error("Studio Display is not in the known display cache.")
@@ -779,6 +783,9 @@ async function readKnownBrightness({ readDDC = true, includeFeatures = false } =
             hdrMaxLuminance: monitor.hdrMaxLuminance,
             hdrMaxFullFrameLuminance: monitor.hdrMaxFullFrameLuminance,
             xdrBoostSupported: monitor.xdrBoostSupported
+        }
+        if (monitor.referenceModes) {
+            result[monitor.id].referenceModes = monitor.referenceModes
         }
         if (monitorsWithFeatures.has(monitor.id) && monitor.features) {
             result[monitor.id].features = monitor.features
@@ -1078,14 +1085,170 @@ function shouldEnrichCapabilities() {
 
 let appleStudioUnavailable = false
 let lastAppleWinUsbMissingJson = "[]"
+let referenceModeSwitchPauseUntilMs = 0
+let referenceModeSwitchSettleTimer = null
+let referenceModeSwitchInProgress = false
+const activeRefModeCatalogScans = new Set()
 const {
     APPLE_VENDOR_ID,
     PRO_DISPLAY_XDR_PRODUCT_ID,
+    REFERENCE_MODE_SWITCH_SETTLE_MS,
     isWinUsbDriverMissingError,
     getFallbackAppleDisplays,
     getAppleDisplayAliasKey,
-    readAppleAmbientLightSensors
+    readAppleAmbientLightSensors,
+    readAppleReferenceModesBySerial,
+    setAppleReferenceModeBySerial,
+    clearCachedRefModeCatalog
 } = require("./apple-display-utils")
+
+function emitAppleReferenceModeStatus(payload) {
+    if (typeof process.send === "function") {
+        process.send({
+            type: "appleReferenceModeStatus",
+            ...payload
+        })
+    }
+}
+
+function enumerateAppleReferenceModesBackground(monitorKey, serial, display = null, force = false) {
+    if (!serial || activeRefModeCatalogScans.has(serial) || shouldPauseAppleUsbHid()) return
+    activeRefModeCatalogScans.add(serial)
+    ;(async () => {
+        try {
+            if (force) clearCachedRefModeCatalog(serial)
+            const readOptions = {
+                serial,
+                enumerateAll: true,
+                skipCatalogCache: force,
+                yieldBetweenSlots: true,
+                shouldAbort: () => shouldPauseAppleUsbHid()
+            }
+            const fullRefModes = typeof display?.getReferenceModes === "function"
+                ? await display.getReferenceModes(readOptions)
+                : await readAppleReferenceModesBySerial(serial, readOptions)
+
+            if (fullRefModes?.supported && monitors?.[monitorKey]) {
+                monitors[monitorKey].referenceModes = fullRefModes
+                if (typeof process.send === "function") {
+                    process.send({
+                        type: "appleReferenceModesUpdated",
+                        monitorKey,
+                        id: monitors[monitorKey].id,
+                        referenceModes: fullRefModes
+                    })
+                }
+            }
+        } catch (e) {
+            console.log("enumerateAppleReferenceModesBackground() failed", e)
+        } finally {
+            activeRefModeCatalogScans.delete(serial)
+        }
+    })()
+}
+
+async function handleRefreshAppleReferenceModes(data = {}) {
+    if (appleStudioUnavailable || shouldPauseAppleUsbHid()) return
+    const targetMonitor = data.id ? findMonitorById(data.id) : null
+    const list = targetMonitor
+        ? [targetMonitor]
+        : Object.values(monitors || {}).filter(m => m?.type === "studio-display" && m?.serial)
+
+    for (const mon of list) {
+        if (!mon?.serial || !mon?.key) continue
+        const display = monitorsAppleStudio[mon.key] || null
+        enumerateAppleReferenceModesBackground(mon.key, mon.serial, display, true)
+    }
+}
+
+async function handleSetAppleReferenceMode(data = {}) {
+    const { id, index, targetName } = data
+    const monitor = findMonitorById(id)
+    if (!monitor || monitor.type !== "studio-display" || !monitor.serial) {
+        emitAppleReferenceModeStatus({
+            monitorId: id,
+            status: "error",
+            error: "Apple display not available"
+        })
+        return
+    }
+    if (referenceModeSwitchInProgress) {
+        emitAppleReferenceModeStatus({
+            monitorId: monitor.id,
+            monitorKey: monitor.key,
+            status: "busy",
+            targetIndex: index,
+            targetName
+        })
+        return
+    }
+
+    referenceModeSwitchInProgress = true
+    try {
+        // Safely ramp down any active >480-nit XDR Boost before triggering a TCON mode switch
+        const xdrState = xdrStateById.get(monitor.id)
+        const needsXdrRamp = Boolean(
+            xdrState && (xdrState.currentNits > XDR_SDR_MAX_NITS || xdrState.targetNits > XDR_SDR_MAX_NITS || xdrState.isSlewing)
+        )
+        if (needsXdrRamp) {
+            emitAppleReferenceModeStatus({
+                monitorId: monitor.id,
+                monitorKey: monitor.key,
+                status: "ramping-xdr",
+                targetIndex: index,
+                targetName
+            })
+            await resetAllXdrBoostSafe()
+        }
+
+        emitAppleReferenceModeStatus({
+            monitorId: monitor.id,
+            monitorKey: monitor.key,
+            status: "switching",
+            targetIndex: index,
+            targetName
+        })
+
+        // Pause Apple USB HID polling (ALS & brightness) across the expected ~5s USB/EDID re-enumeration
+        referenceModeSwitchPauseUntilMs = Date.now() + REFERENCE_MODE_SWITCH_SETTLE_MS
+
+        const cachedDisplay = monitorsAppleStudio[monitor.key]
+        if (typeof cachedDisplay?.setReferenceMode === "function") {
+            await cachedDisplay.setReferenceMode(index)
+        } else {
+            await setAppleReferenceModeBySerial(monitor.serial, index)
+        }
+
+        // Pro Display XDR detaches and re-attaches USB with a new address on mode switch
+        delete monitorsAppleStudio[monitor.key]
+
+        if (referenceModeSwitchSettleTimer) clearTimeout(referenceModeSwitchSettleTimer)
+        referenceModeSwitchSettleTimer = setTimeout(() => {
+            referenceModeSwitchSettleTimer = null
+            referenceModeSwitchInProgress = false
+            referenceModeSwitchPauseUntilMs = 0
+            emitAppleReferenceModeStatus({
+                monitorId: monitor.id,
+                monitorKey: monitor.key,
+                status: "done",
+                targetIndex: index,
+                targetName
+            })
+        }, REFERENCE_MODE_SWITCH_SETTLE_MS)
+    } catch (e) {
+        console.log("\x1b[41m" + "handleSetAppleReferenceMode(): failed" + "\x1b[0m", e)
+        referenceModeSwitchInProgress = false
+        referenceModeSwitchPauseUntilMs = 0
+        emitAppleReferenceModeStatus({
+            monitorId: monitor.id,
+            monitorKey: monitor.key,
+            status: "error",
+            error: e?.message || String(e),
+            targetIndex: index,
+            targetName
+        })
+    }
+}
 
 function reportAppleWinUsbMissing(missingDevices) {
     const normalized = Array.isArray(missingDevices) ? missingDevices : []
@@ -1112,7 +1275,8 @@ function preserveCachedStudioDisplays(targetMonitors) {
             brightness: cached.brightness,
             brightnessRaw: cached.brightnessRaw,
             brightnessMax: cached.brightnessMax || 100,
-            brightnessValues: cached.brightnessValues
+            brightnessValues: cached.brightnessValues,
+            ...(cached.referenceModes ? { referenceModes: cached.referenceModes } : {})
         })
     }
 }
@@ -1166,6 +1330,20 @@ getStudioDisplay = async (monitors) => {
             const monitorKey = existingKey || hwid[2]
             const existingMonitor = monitors[monitorKey] || {}
             const monitorHwid = existingMonitor.hwid?.length ? existingMonitor.hwid : hwid
+            let referenceModes = existingMonitor.referenceModes || null
+            if (typeof display.getReferenceModes === "function") {
+                try {
+                    const fastRefModes = await display.getReferenceModes({ serial, enumerateAll: false })
+                    if (fastRefModes?.supported) {
+                        referenceModes = fastRefModes
+                        if (!fastRefModes.catalogComplete) {
+                            enumerateAppleReferenceModesBackground(monitorKey, serial, display, false)
+                        }
+                    }
+                } catch (refErr) {
+                    console.log("getStudioDisplay(): failed to read Apple Reference Modes", refErr)
+                }
+            }
             usedKeys.push(monitorKey)
             updateDisplay(monitors, monitorKey, {
                 name: existingMonitor.name || modelName || "Apple Studio Display",
@@ -1179,7 +1357,8 @@ getStudioDisplay = async (monitors) => {
                 brightnessMax: 100,
                 brightnessValues: [brightness, 100],
                 min: 0,
-                max: 100
+                max: 100,
+                ...(referenceModes ? { referenceModes } : {})
             })
             displays[monitorKey] = display
             count++
@@ -1910,6 +2089,9 @@ function findMonitorById(id) {
 }
 
 function shouldPauseAppleUsbHid(now = Date.now()) {
+    if (referenceModeSwitchInProgress || (referenceModeSwitchPauseUntilMs > 0 && now < referenceModeSwitchPauseUntilMs)) {
+        return true
+    }
     for (const state of xdrStateById.values()) {
         if (state.isSlewing) return true
         if (state.currentNits > XDR_SDR_MAX_NITS || state.targetNits > XDR_SDR_MAX_NITS) return true
@@ -2130,10 +2312,14 @@ function setBrightness(brightness, id) {
                 // Check if user has set a custom brightness VCP code for this monitor
                 const hasCustomBrightnessVCP = monitor.hwid && ddcBrightnessVCPs[monitor.hwid[1]]
                 if (monitor.type == "studio-display") {
-                    if (monitor.hdr === "active" || shouldPauseAppleUsbHid()) {
+                    if (
+                        monitor.hdr === "active" ||
+                        monitor.referenceModes?.activePreset?.brightnessLocked ||
+                        shouldPauseAppleUsbHid()
+                    ) {
                         // Apple Pro Display XDR / Studio Display ignores USB HID brightness
-                        // while Windows HDR is active; skip redundant USB HID writes so rapid
-                        // hotkeys or knobs never contend with ALS or XDR boost transitions.
+                        // while Windows HDR is active or a Reference Mode locks hardware luminance;
+                        // skip redundant USB HID writes so hotkeys/knobs never contend with ALS or transitions.
                         return true
                     }
                     queueStudioDisplayBrightness(monitor.serial, brightness)

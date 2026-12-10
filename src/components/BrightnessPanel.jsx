@@ -25,7 +25,8 @@ const BrightnessPanel = memo(function BrightnessPanel() {
     update: false,
     sleeping: false,
     updateProgress: 0,
-    slidersLocked: window.slidersLocked
+    slidersLocked: window.slidersLocked,
+    referenceModeStatus: window.referenceModeStatus || null
   })
   const [doBackgroundEvent, setDoBackgroundEvent] = useState(false)
   const [levelsChanged, setLevelsChanged] = useState(false)
@@ -228,6 +229,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
     const handleSleepUpdated = (e) => recievedSleep(e)
     const handleSlidersLockedUpdated = (e) => handleSlidersLockedUpdate(e)
     const handleProgressUpdated = (e) => handleUpdateProgress(e)
+    const handleReferenceModeStatusUpdated = (e) => setState(prev => ({ ...prev, referenceModeStatus: e.detail || null }))
 
     window.addEventListener("monitorsUpdated", handleMonitorsUpdated)
     window.addEventListener("settingsUpdated", handleSettingsUpdated)
@@ -235,6 +237,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
     window.addEventListener("updateUpdated", handleUpdateUpdated)
     window.addEventListener("sleepUpdated", handleSleepUpdated)
     window.addEventListener("slidersLocked", handleSlidersLockedUpdated)
+    window.addEventListener("referenceModeStatusUpdated", handleReferenceModeStatusUpdated)
 
     if (window.isAppX === false) {
       window.addEventListener("updateProgress", handleProgressUpdated)
@@ -248,6 +251,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
     window.requestSettings()
     window.requestMonitors()
     window.ipc.send('request-localization')
+    window.ipc.send('request-reference-mode-status')
     window.reactReady = true
 
     return () => {
@@ -257,6 +261,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
       window.removeEventListener("updateUpdated", handleUpdateUpdated)
       window.removeEventListener("sleepUpdated", handleSleepUpdated)
       window.removeEventListener("slidersLocked", handleSlidersLockedUpdated)
+      window.removeEventListener("referenceModeStatusUpdated", handleReferenceModeStatusUpdated)
       window.removeEventListener("updateProgress", handleProgressUpdated)
     }
   }, [])
@@ -301,7 +306,11 @@ const BrightnessPanel = memo(function BrightnessPanel() {
         })
         let useFeatures = false
         // Check if we should use the extended DDC/CI layout or simple layout
-        for (const { hwid } of sorted) {
+        for (const monitor of sorted) {
+          const { hwid } = monitor
+          if (monitor.referenceModes?.supported && monitor.referenceModes.presets?.length > 0 && window.settings?.appleReferenceModeFlyout?.[monitor.key] !== false) {
+            useFeatures = true
+          }
           const monitorFeatures = window.settings?.monitorFeatures?.[hwid[1]]
           for (const vcp in monitorFeatures) {
             if (vcp == "0x10" || vcp == "0x13" || vcp == "0xD6") {
@@ -350,6 +359,29 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                 useFeatures = true
                 showHDRSliders = true
               }
+              const refModes = monitor.referenceModes
+              const showRefModePicker = Boolean(
+                refModes?.supported &&
+                Array.isArray(refModes.presets) &&
+                refModes.presets.length > 0 &&
+                window.settings?.appleReferenceModeFlyout?.[monitor.key] !== false
+              )
+              if (showRefModePicker) {
+                hasFeatures = true
+                useFeatures = true
+              }
+              const activePreset = refModes?.activePreset || null
+              const isSdrHardwareLocked = Boolean(
+                activePreset?.brightnessLocked &&
+                monitor.type === "studio-display" &&
+                monitor.hdr !== "active" &&
+                !usesGammaSlider(monitor)
+              )
+              const monRefStatus = (
+                state.referenceModeStatus &&
+                (state.referenceModeStatus.monitorId === monitor.id || state.referenceModeStatus.monitorKey === monitor.key)
+              ) ? state.referenceModeStatus : null
+              const isRefModeBusy = Boolean(monRefStatus && (monRefStatus.status === "ramping-xdr" || monRefStatus.status === "switching"))
               const powerOff = () => {
                 window.ipc.send("sleep-display", monitor.hwid.join("#"))
                 monitor.features["0xD6"][0] = (monitor.features["0xD6"][0] >= 4 ? 1 : settings.ddcPowerOffValue)
@@ -370,11 +402,69 @@ const BrightnessPanel = memo(function BrightnessPanel() {
               const liveNits = Math.round(sdrLevelToNits(liveSdrLevel, xdrEnabled, xdrMaxNits))
               const xdrActive = xdrEnabled && liveNits > XDR_SDR_MAX_NITS
               const showXdrBadge = () => {
+                if (isSdrHardwareLocked) {
+                  const nitsLabel = Number.isFinite(activePreset?.defaultNits) ? `${Math.round(activePreset.defaultNits)} nits` : T.t("SETTINGS_REF_MODE_LOCKED", "")
+                  return (
+                    <span className="xdr-badge" data-locked="true" title={T.t("PANEL_REF_MODE_LOCKED_HINT", Math.round(activePreset?.defaultNits || 0))}>
+                      <span className="icon vfix" style={{ fontSize: "10px", marginRight: "4px" }}>&#xE72E;</span>{nitsLabel}
+                    </span>
+                  )
+                }
                 if (!xdrEnabled) return null
                 return (
                   <span className="xdr-badge" data-active={xdrActive ? "true" : "false"}>
                     {xdrActive ? `XDR · ${liveNits} nits` : `${liveNits} nits`}
                   </span>
+                )
+              }
+
+              const renderRefModeRow = () => {
+                if (!showRefModePicker) return null
+                const presets = refModes.presets
+                const activeIdx = refModes.activeIndex ?? 0
+                let statusText = null
+                if (monRefStatus?.status === "ramping-xdr") {
+                  statusText = T.t("PANEL_REF_MODE_RAMPING_XDR")
+                } else if (monRefStatus?.status === "switching") {
+                  statusText = T.t("PANEL_REF_MODE_SWITCHING", monRefStatus.targetName || "")
+                } else if (monRefStatus?.status === "error") {
+                  statusText = T.t("PANEL_REF_MODE_ERROR")
+                } else if (isSdrHardwareLocked && Number.isFinite(activePreset?.defaultNits)) {
+                  statusText = T.t("PANEL_REF_MODE_LOCKED_HINT", Math.round(activePreset.defaultNits))
+                } else if (activePreset?.brightnessLocked && monitor.hdr === "active" && Number.isFinite(activePreset?.defaultNits)) {
+                  statusText = T.t("PANEL_REF_MODE_LOCKED_HDR_HINT", Math.round(activePreset.defaultNits))
+                }
+                return (
+                  <div className="reference-mode-block" key={monitor.key + "_refmode"}>
+                    <div className="feature-row feature-reference-mode">
+                      <div className="feature-icon" title={T.t("SETTINGS_REF_MODE_DETAIL_LABEL")}>
+                        <span className="icon vfix">&#xE790;</span>
+                      </div>
+                      <select
+                        className="reference-mode-select"
+                        value={activeIdx}
+                        disabled={isRefModeBusy}
+                        onChange={(e) => {
+                          const idx = parseInt(e.target.value, 10)
+                          const chosen = presets.find(p => p.index === idx)
+                          if (chosen && chosen.index !== activeIdx) {
+                            window.setReferenceMode?.(monitor.id, chosen.index, chosen.uuid, chosen.name)
+                          }
+                        }}
+                      >
+                        {presets.map(preset => (
+                          <option key={preset.uuid || preset.index} value={preset.index}>
+                            {preset.name}{preset.brightnessLocked && Number.isFinite(preset.defaultNits) ? ` (${Math.round(preset.defaultNits)} nits)` : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {statusText ? (
+                      <div className="reference-mode-status" data-busy={isRefModeBusy ? "true" : "false"}>
+                        {statusText}
+                      </div>
+                    ) : null}
+                  </div>
                 )
               }
               
@@ -407,7 +497,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                 }
                 return (
                   <div className="monitor-sliders" key={monitor.key}>
-                    <Slider name={getMonitorName(monitor, state.names)} id={monitor.id} level={monitor.brightness} min={0} max={100} num={monitor.num} monitortype={monitor.type} hwid={monitor.key} key={monitor.key} onChange={handleChange} xdrEnabled={xdrOnMainSlider} xdrActive={xdrOnMainSlider && xdrActive} xdrBreakpoint={XDR_SDR_BREAKPOINT_PERCENT} afterName={<>{showXdrBadge()}{showPowerButton()}</>} scrollAmount={window.settings?.scrollFlyoutAmount} />
+                    <Slider name={getMonitorName(monitor, state.names)} id={monitor.id} level={monitor.brightness} min={0} max={100} num={monitor.num} monitortype={monitor.type} hwid={monitor.key} key={monitor.key} onChange={handleChange} disabled={isSdrHardwareLocked} xdrEnabled={xdrOnMainSlider} xdrActive={xdrOnMainSlider && xdrActive} xdrBreakpoint={XDR_SDR_BREAKPOINT_PERCENT} afterName={<>{showXdrBadge()}{showPowerButton()}</>} scrollAmount={window.settings?.scrollFlyoutAmount} />
                   </div>
                 )
               } else {
@@ -425,11 +515,12 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                     { !isHDROnlySDR && (
                       <div className="feature-row feature-brightness">
                         <div className="feature-icon"><span className="icon vfix">&#xE706;</span></div>
-                        <Slider id={monitor.id} level={monitor.brightness} min={0} max={100} num={monitor.num} monitortype={monitor.type} hwid={monitor.key} key={monitor.key} onChange={handleChange} xdrEnabled={xdrOnMainSlider} xdrActive={xdrOnMainSlider && xdrActive} xdrBreakpoint={XDR_SDR_BREAKPOINT_PERCENT} scrollAmount={window.settings?.scrollFlyoutAmount} />
+                        <Slider id={monitor.id} level={monitor.brightness} min={0} max={100} num={monitor.num} monitortype={monitor.type} hwid={monitor.key} key={monitor.key} onChange={handleChange} disabled={isSdrHardwareLocked} xdrEnabled={xdrOnMainSlider} xdrActive={xdrOnMainSlider && xdrActive} xdrBreakpoint={XDR_SDR_BREAKPOINT_PERCENT} scrollAmount={window.settings?.scrollFlyoutAmount} />
                       </div>
                     )}
                     <DDCCISliders monitor={monitor} monitorFeatures={monitorFeatures} scrollAmount={window.settings?.scrollFlyoutAmount} />
                     {(showHDRSliders || isHDROnlySDR) ? <HDRSliders monitor={monitor} onSDRChange={handleSDRChange} scrollAmount={window.settings?.scrollFlyoutAmount} /> : null}
+                    {renderRefModeRow()}
                   </div>
                 )
               }
@@ -440,8 +531,27 @@ const BrightnessPanel = memo(function BrightnessPanel() {
     }
   }
 
+  const refOverlayActive = Boolean(
+    state.referenceModeStatus &&
+    (state.referenceModeStatus.status === "ramping-xdr" || state.referenceModeStatus.status === "switching" || state.referenceModeStatus.status === "done")
+  )
+  const getRefOverlayText = () => {
+    const st = state.referenceModeStatus
+    if (!st) return ""
+    if (st.status === "ramping-xdr") return T.t("PANEL_REF_MODE_RAMPING_XDR")
+    if (st.status === "switching") return T.t("PANEL_REF_MODE_SWITCHING", st.targetName || "")
+    if (st.status === "done") return T.t("PANEL_REF_MODE_SWITCHED", st.targetName || "")
+    return ""
+  }
+
   return (
-    <div className="window-base" data-theme={window.settings.theme || "default"} id="panel" data-sliders-locked={state.slidersLocked}>
+    <div className="window-base" data-theme={window.settings.theme || "default"} id="panel" data-sliders-locked={state.slidersLocked} data-ref-mode-overlay={refOverlayActive ? "true" : undefined}>
+      {refOverlayActive ? (
+        <div className="reference-mode-overlay-toast">
+          <span className="icon vfix">&#xE790;</span>
+          <span className="toast-text">{getRefOverlayText()}</span>
+        </div>
+      ) : null}
       <div className="titlebar">
         <div className="title">{T.t("PANEL_TITLE")}</div>
         <div className="icons">

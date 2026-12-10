@@ -7,12 +7,13 @@ export default class Slider extends Component {
 
     firingEvent = false
     handleChange = (event) => {
+        if (this.props.disabled) return;
         if(event.target.value !== this.props.level)
         this.setState({ level: this.cap(event.target.value) }, this.fireChange)
     }
 
     handleWheel = (event) => {
-        if (this.props.scrolling === false) return false;
+        if (this.props.scrolling === false || this.props.disabled) return false;
         this.setState({ level: this.cap((this.state.level * 1) + Math.sign(event.deltaY) * -1 * (this.props.scrollAmount ?? 1)) }, this.fireChange)
     }
 
@@ -79,20 +80,21 @@ export default class Slider extends Component {
         const min = (this.props.min || 0) * 1
         const max = (this.props.max || 100) * 1
         const level = this.cap(this.props.level)
+        const disabled = Boolean(this.props.disabled)
         const xdrEnabled = Boolean(this.props.xdrEnabled)
         const xdrActive = Boolean(this.props.xdrActive)
         const xdrBreakpoint = Number.isFinite(this.props.xdrBreakpoint) ? this.props.xdrBreakpoint : 60
         const notchPercent = Math.min(100, Math.max(0, ((xdrBreakpoint - min) / (max - min)) * 100))
         return (
-            <div className="monitor-item" onWheel={this.handleWheel}>
+            <div className="monitor-item" onWheel={this.handleWheel} data-disabled={disabled ? "true" : undefined}>
                 {this.getName()}
-                <div className="input--range" data-height={this.props.height} data-xdr-enabled={xdrEnabled ? "true" : undefined} data-xdr-active={xdrActive ? "true" : undefined}>
+                <div className="input--range" data-height={this.props.height} data-disabled={disabled ? "true" : undefined} data-xdr-enabled={xdrEnabled ? "true" : undefined} data-xdr-active={xdrActive ? "true" : undefined}>
                     <div className="rangeGroup">
-                        <input type="range" min={min} max={max} value={level} data-percent={displayLevel(level) + "%"} onChange={this.handleChange} className="range" />
+                        <input type="range" min={min} max={max} value={level} disabled={disabled} data-percent={displayLevel(level) + "%"} onChange={this.handleChange} className="range" />
                         <div className="progress" style={this.progressStyle()}></div>
-                        {xdrEnabled ? <div className="xdr-notch" style={{ left: notchPercent + "%" }} title="480 nits (Standard HDR / XDR Boost boundary)"></div> : null}
+                        {xdrEnabled && !disabled ? <div className="xdr-notch" style={{ left: notchPercent + "%" }} title="480 nits (Standard HDR / XDR Boost boundary)"></div> : null}
                     </div>
-                    <input type="number" min={min} max={max} value={displayLevel(level)} onChange={this.handleChange} className="val" />
+                    <input type="number" min={min} max={max} value={displayLevel(level)} disabled={disabled} onChange={this.handleChange} className="val" />
                 </div>
             </div>
         );

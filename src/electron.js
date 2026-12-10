@@ -100,6 +100,9 @@ const {
   computePanelBounds,
   resolveTrayIconDescriptor
 } = require("./muelle-utils")
+const {
+  resolveReferenceModePreset
+} = require("./apple-display-utils")
 const setWindowPos = () => { }
 const AccentColors = require("windows-accent-colors")
 let acrylicModule = null
@@ -533,6 +536,12 @@ function startMonitorThread({ allowWhileWindowsIdle = false } = {}) {
       }
       if (data.type === "appleDisplayWinUsbStatus") {
         updateAppleWinUsbStatus(data.missing)
+      }
+      if (data.type === "appleReferenceModesUpdated") {
+        handleAppleReferenceModesUpdated(data)
+      }
+      if (data.type === "appleReferenceModeStatus") {
+        handleAppleReferenceModeStatus(data)
       }
       monitorsEventEmitter.emit(data.type, data)
     }
@@ -1065,6 +1074,8 @@ const defaultSettings = {
   sdrAsMainSlider: false,
   xdrBrightnessDisplays: {},
   xdrBrightnessMaxNits: {},
+  appleReferenceModeFlyout: {},
+  pauseLightSensorInLockedReferenceMode: true,
   checkForUpdates: !isDev,
   dismissedUpdate: '',
   language: "system",
@@ -2079,9 +2090,44 @@ async function doHotkey(hotkey, options = {}) {
               // Determine new value
               newValue = 0
 
+              if (action.target === "referenceMode") {
+                const presets = monitor?.referenceModes?.presets
+                if (!monitor?.referenceModes?.supported || !Array.isArray(presets) || presets.length === 0) {
+                  continue
+                }
+                let chosenPreset = null
+                if (action.type === "set") {
+                  chosenPreset = resolveReferenceModePreset(presets, action.value)
+                } else if (action.type === "cycle" && Array.isArray(action.values) && action.values.length > 0) {
+                  const resolvedList = action.values
+                    .map(v => resolveReferenceModePreset(presets, v))
+                    .filter(Boolean)
+                  if (resolvedList.length > 0) {
+                    const activeIdx = monitor.referenceModes.activeIndex
+                    const activeUuid = monitor.referenceModes.activePreset?.uuid
+                    const curPos = resolvedList.findIndex(p =>
+                      (activeUuid && p.uuid && p.uuid.toLowerCase() === activeUuid.toLowerCase()) ||
+                      p.index === activeIdx
+                    )
+                    chosenPreset = resolvedList[(curPos + 1) % resolvedList.length]
+                  }
+                }
+                if (chosenPreset) {
+                  hotkeyMonitors.push({
+                    monitor,
+                    value: chosenPreset
+                  })
+                }
+                continue
+              }
+
               if (action.type === "offset") {
                 let currentValue = 0
-                if (action.target === "brightness") {
+                if (action.target === "referenceMode") {
+                if (value && Number.isInteger(value.index)) {
+                  triggerAppleReferenceModeSwitch(monitor, value.index, value.name, true)
+                }
+              } else if (action.target === "brightness") {
                   currentValue = monitor.brightness
                 } else if (action.target === "sdr") {
                   currentValue = monitor.sdrLevel ?? 0
@@ -2105,7 +2151,11 @@ async function doHotkey(hotkey, options = {}) {
                 }
 
                 let currentCycleValue = 0
-                if (action.target === "brightness") {
+                if (action.target === "referenceMode") {
+                if (value && Number.isInteger(value.index)) {
+                  triggerAppleReferenceModeSwitch(monitor, value.index, value.name, true)
+                }
+              } else if (action.target === "brightness") {
                   currentCycleValue = monitor.brightness
                 } else if (action.target === "sdr") {
                   currentCycleValue = monitor.sdrLevel ?? 0
@@ -2156,7 +2206,11 @@ async function doHotkey(hotkey, options = {}) {
           if (hotkeyMonitors?.length) {
             for (const hotkeyMonitor of hotkeyMonitors) {
               const { monitor, value } = hotkeyMonitor
-              if (action.target === "brightness") {
+              if (action.target === "referenceMode") {
+                if (value && Number.isInteger(value.index)) {
+                  triggerAppleReferenceModeSwitch(monitor, value.index, value.name, true)
+                }
+              } else if (action.target === "brightness") {
                 const normalizedAdjust = minMax(value)
                 monitors[monitor.key].brightness = normalizedAdjust
                 sendToAllWindows('monitors-updated', monitors);
@@ -2243,8 +2297,12 @@ async function hotkeyOverlayShow() {
   await toggleTray(true, true)
 
   if (settings?.isWin11) {
-    const panelHeight = 14 + 36 + (28 * monitorCount)
-    const panelWidth = 216
+    const isRefModeOverlay = Boolean(
+      activeReferenceModeStatus &&
+      (activeReferenceModeStatus.status === "ramping-xdr" || activeReferenceModeStatus.status === "switching")
+    )
+    const panelHeight = isRefModeOverlay ? 68 : (14 + 36 + (28 * monitorCount))
+    const panelWidth = isRefModeOverlay ? 284 : 216
     const primaryDisplay = screen.getPrimaryDisplay()
 
     // Only add gap if the taskbar is actually hidden (not taking up space).
@@ -3220,7 +3278,7 @@ function applyKnownBrightness(knownBrightness, readStartedAt) {
     if (!known) continue
     const reading = Object.assign({}, monitor, known)
     settleBrightnessReading(reading, monitor, readStartedAt)
-    for (const field of ["brightness", "brightnessRaw", "brightnessMax", "gammaBrightness", "sdrLevel", "sdrNits", "hdr", "hdrMaxLuminance", "hdrMaxFullFrameLuminance", "xdrBoostSupported"]) {
+    for (const field of ["brightness", "brightnessRaw", "brightnessMax", "gammaBrightness", "sdrLevel", "sdrNits", "hdr", "hdrMaxLuminance", "hdrMaxFullFrameLuminance", "xdrBoostSupported", "referenceModes"]) {
       if (reading[field] !== undefined) monitor[field] = reading[field]
     }
     // Feature values, when the read included them
@@ -3639,6 +3697,10 @@ function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness
 
     if(vcp == "brightness" && usesGammaSlider(monitor)) {
       vcp = "gamma"
+    }
+
+    if (vcp === "brightness" && monitor.type === "studio-display" && monitor.referenceModes?.activePreset?.brightnessLocked) {
+      return false
     }
 
     // Feature VCPs need the enriched monitor map. A Fast-only result can be
@@ -4189,6 +4251,88 @@ ipcMain.on('set-sdr-brightness', (e, values) => {
 ipcMain.on('set-gamma-brightness', (e, values) => {
   setRecentlyInteracted(true)
   setGammaBrightnessThrottle(values.monitor, values.value)
+})
+
+let activeReferenceModeStatus = null
+let clearRefModeStatusTimer = null
+
+function handleAppleReferenceModesUpdated(data) {
+  if (!data?.referenceModes) return
+  const key = data.monitorKey
+  const mon = (key && monitors?.[key]) || Object.values(monitors || {}).find(m => m?.id === data.id)
+  if (!mon) return
+  mon.referenceModes = data.referenceModes
+  lightSensor.setMonitors(monitors)
+  sendToAllWindows('monitors-updated', monitors)
+}
+
+function handleAppleReferenceModeStatus(data) {
+  if (!data) return
+  if (clearRefModeStatusTimer) {
+    clearTimeout(clearRefModeStatusTimer)
+    clearRefModeStatusTimer = null
+  }
+
+  if (data.status === "ramping-xdr" || data.status === "switching") {
+    activeReferenceModeStatus = data
+    sendToAllWindows("reference-mode-status", data)
+    if (panelState !== "visible") {
+      hotkeyOverlayStart(9000, true)
+    }
+  } else if (data.status === "done") {
+    activeReferenceModeStatus = data
+    sendToAllWindows("reference-mode-status", data)
+    refreshMonitors(false)
+    clearRefModeStatusTimer = setTimeout(() => {
+      activeReferenceModeStatus = null
+      sendToAllWindows("reference-mode-status", null)
+      if (panelState === "overlay") hotkeyOverlayHide(true)
+    }, 1500)
+  } else {
+    activeReferenceModeStatus = data
+    sendToAllWindows("reference-mode-status", data)
+    clearRefModeStatusTimer = setTimeout(() => {
+      activeReferenceModeStatus = null
+      sendToAllWindows("reference-mode-status", null)
+      if (panelState === "overlay") hotkeyOverlayHide(true)
+    }, 3000)
+  }
+}
+
+function triggerAppleReferenceModeSwitch(monitor, index, targetName = "", fromHotkey = false) {
+  if (!monitor || !monitorsThread) return false
+  if (!Number.isInteger(index) || index < 0) return false
+  setRecentlyInteracted(true)
+  monitorsThread.send({
+    type: "setAppleReferenceMode",
+    id: monitor.id,
+    index,
+    targetName: targetName || monitor.referenceModes?.presets?.find(p => p.index === index)?.name || "",
+    fromHotkey
+  })
+  return true
+}
+
+ipcMain.on('set-reference-mode', (e, values) => {
+  if (!values?.monitor) return
+  const monitor = Object.values(monitors || {}).find(m => m?.id === values.monitor || m?.key === values.monitor)
+  if (!monitor?.referenceModes?.supported) return
+  const preset = resolveReferenceModePreset(monitor.referenceModes.presets, values.uuid ?? values.index)
+  const targetIndex = preset ? preset.index : (Number.isInteger(Number(values.index)) ? parseInt(values.index, 10) : -1)
+  if (targetIndex < 0) return
+  triggerAppleReferenceModeSwitch(monitor, targetIndex, preset?.name || values.name || "", false)
+})
+
+ipcMain.on('refresh-reference-modes', (e, values) => {
+  if (!monitorsThread) return
+  monitorsThread.send({
+    type: "refreshAppleReferenceModes",
+    id: values?.monitor || null
+  })
+})
+
+ipcMain.on('request-reference-mode-status', (e) => {
+  e.sender.send('reference-mode-status', activeReferenceModeStatus)
 })
 
 ipcMain.on('get-window-history', () => sendToAllWindows('window-history', windowHistory))

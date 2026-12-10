@@ -192,7 +192,130 @@ export default function MonitorFeatures(props) {
         )
 
     } else if (monitor.type === "studio-display") {
-        extraHTML.push(<p key="studio-display">Brightness is available for this Studio Display from the brightness panel. DDC/CI features are not supported.</p>)
+        const refModes = monitor.referenceModes
+        if (refModes?.supported) {
+            const flyoutEnabled = props.flyoutRefModeEnabled !== false
+            const pauseAlsLocked = props.pauseLightSensorInLockedReferenceMode !== false
+            const activeIdx = refModes.activeIndex ?? 0
+            const presets = Array.isArray(refModes.presets) ? refModes.presets : []
+            const monStatus = (
+                props.referenceModeStatus &&
+                (props.referenceModeStatus.monitorId === monitor.id || props.referenceModeStatus.monitorKey === monitor.key)
+            ) ? props.referenceModeStatus : null
+            const isBusy = Boolean(monStatus && (monStatus.status === "ramping-xdr" || monStatus.status === "switching"))
+
+            const capsSummary = refModes.capabilities?.peakNits
+                ? ` (${refModes.capabilities.peakNits} / ${refModes.capabilities.sustainedNits} nits)`
+                : ""
+
+            let statusNotice = null
+            if (monStatus?.status === "ramping-xdr") {
+                statusNotice = T.t("PANEL_REF_MODE_RAMPING_XDR")
+            } else if (monStatus?.status === "switching") {
+                statusNotice = T.t("PANEL_REF_MODE_SWITCHING", monStatus.targetName || "")
+            } else if (monStatus?.status === "error") {
+                statusNotice = `${T.t("PANEL_REF_MODE_ERROR")}${monStatus.error ? `: ${monStatus.error}` : ""}`
+            }
+
+            extraHTML.push(
+                <SettingsOption
+                    className="monitor-feature-item"
+                    key="apple-reference-modes"
+                    icon="E790"
+                    title={`${T.t("SETTINGS_REF_MODE_TITLE")}${capsSummary}`}
+                    description={T.t("SETTINGS_REF_MODE_FLYOUT_DESC")}
+                    expandable={true}
+                    startExpanded={true}
+                    input={
+                        <div className="inputToggle-generic">
+                            <input
+                                type="checkbox"
+                                checked={flyoutEnabled}
+                                data-checked={flyoutEnabled}
+                                onChange={(e) => props.onToggleFlyoutRefMode?.(monitor, e.target.checked)}
+                            />
+                        </div>
+                    }
+                >
+                    <SettingsChild
+                        title={T.t("SETTINGS_REF_MODE_PAUSE_ALS_TITLE")}
+                        description={T.t("SETTINGS_REF_MODE_PAUSE_ALS_DESC")}
+                        input={
+                            <div className="inputToggle-generic">
+                                <input
+                                    type="checkbox"
+                                    checked={pauseAlsLocked}
+                                    data-checked={pauseAlsLocked}
+                                    onChange={(e) => props.onTogglePauseAlsLocked?.(e.target.checked)}
+                                />
+                            </div>
+                        }
+                    />
+                    <SettingsChild
+                        description={
+                            <>
+                                <em>{T.t("SETTINGS_REF_MODE_RECONNECT_NOTE")}</em>
+                                {statusNotice ? (<><br /><b>{statusNotice}</b></>) : null}
+                            </>
+                        }
+                        input={
+                            <a
+                                className={isBusy ? "button disabled" : "button"}
+                                onClick={() => { if (!isBusy) window.refreshReferenceModes?.(monitor.id) }}
+                            >
+                                <span className="icon vfix" style={{ marginRight: "6px" }}>&#xE72C;</span>
+                                {T.t("SETTINGS_REF_MODE_REFRESH")}
+                            </a>
+                        }
+                    />
+                    {presets.map(preset => {
+                        const isActive = preset.index === activeIdx
+                        const specParts = []
+                        if (preset.gamutLabel) specParts.push(preset.gamutLabel)
+                        if (preset.whitePointLabel) specParts.push(preset.whitePointLabel)
+                        if (preset.transferLabel) specParts.push(preset.transferLabel)
+                        if (preset.brightnessLocked && Number.isFinite(preset.defaultNits)) {
+                            specParts.push(T.t("SETTINGS_REF_MODE_LOCKED", Math.round(preset.defaultNits)))
+                        } else if (Number.isFinite(preset.minNits) && Number.isFinite(preset.maxNits)) {
+                            specParts.push(T.t("SETTINGS_REF_MODE_ADJUSTABLE", Math.round(preset.minNits), Math.round(preset.maxNits)))
+                        }
+                        if (Number.isFinite(preset.peakNits) && preset.peakNits !== preset.defaultNits) {
+                            specParts.push(`${Math.round(preset.peakNits)} nits peak`)
+                        }
+                        return (
+                            <SettingsChild
+                                key={preset.uuid || preset.index}
+                                icon={preset.brightnessLocked ? "E72E" : "E790"}
+                                title={isActive ? `${preset.name} (${T.t("SETTINGS_REF_MODE_ACTIVE")})` : preset.name}
+                                description={
+                                    <>
+                                        {specParts.length ? (<b>{specParts.join(" · ")}</b>) : null}
+                                        {preset.description ? (<><br />{preset.description}</>) : null}
+                                    </>
+                                }
+                                input={
+                                    <a
+                                        className={(isActive || isBusy) ? "button disabled" : "button"}
+                                        onClick={() => {
+                                            if (!isActive && !isBusy) {
+                                                window.setReferenceMode?.(monitor.id, preset.index, preset.uuid, preset.name)
+                                            }
+                                        }}
+                                    >
+                                        {isActive ? T.t("SETTINGS_REF_MODE_ACTIVE") : T.t("SETTINGS_REF_MODE_ACTIVATE")}
+                                    </a>
+                                }
+                            />
+                        )
+                    })}
+                    {!refModes.catalogComplete ? (
+                        <SettingsChild description={<em>{T.t("SETTINGS_REF_MODE_LOADING")}</em>} />
+                    ) : null}
+                </SettingsOption>
+            )
+        } else {
+            extraHTML.push(<p key="studio-display">Brightness is available for this Studio Display from the brightness panel. DDC/CI features are not supported.</p>)
+        }
     } else {
         extraHTML.push(<p key="none">{T.t("SETTINGS_FEATURES_UNSUPPORTED")}</p>)
     }

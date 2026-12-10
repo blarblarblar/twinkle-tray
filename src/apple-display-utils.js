@@ -26,6 +26,25 @@ const HID_USAGE_PAGE_APPLE_SENSOR_VENDOR = 0xff15
 const HID_USAGE_PAGE_VESA_VIRTUAL_CONTROLS = 0x0082
 const HID_USAGE_BRIGHTNESS = 0x0010
 
+const HID_USAGE_PAGE_APPLE_REFERENCE_MODES = 0xff20
+const HID_USAGE_APPLE_REF_COLLECTION = 0x0001
+const HID_USAGE_APPLE_REF_DEFAULT_INDEX = 0x0002
+const HID_USAGE_APPLE_REF_ACTIVE_INDEX = 0x0003
+const HID_USAGE_APPLE_REF_QUERY_INDEX = 0x0004
+const HID_USAGE_APPLE_REF_WRITABLE = 0x0005
+const HID_USAGE_APPLE_REF_VALID = 0x0006
+const HID_USAGE_APPLE_REF_NAME = 0x0008
+const HID_USAGE_APPLE_REF_DESCRIPTION = 0x0009
+const HID_USAGE_APPLE_REF_LUMINANCE_LEN = 0x000a
+const HID_USAGE_APPLE_REF_LUMINANCE_BLOB = 0x000b
+const HID_USAGE_APPLE_REF_COLORIMETRY_LEN = 0x000c
+const HID_USAGE_APPLE_REF_COLORIMETRY_BLOB = 0x000d
+const HID_USAGE_APPLE_REF_UUID = 0x000e
+const HID_USAGE_APPLE_CAPABILITIES_NITS = 0x0003
+
+const REFERENCE_MODE_MAX_SLOTS = 50
+const REFERENCE_MODE_SWITCH_SETTLE_MS = 8500
+
 const APPLE_ALS_MODEL_NAMES = Object.freeze({
     [STUDIO_DISPLAY_2022_PRODUCT_ID]: "Apple Studio Display",
     [STUDIO_DISPLAY_XDR_2026_PRODUCT_ID]: "Apple Studio Display XDR",
@@ -38,6 +57,16 @@ const BRIGHTNESS_REPORT_LENGTH = 7
 const DEFAULT_HID_REPORT_DESCRIPTOR_LENGTH = 1024
 
 const APPLE_DISPLAY_PROFILES = Object.freeze({
+    [STUDIO_DISPLAY_XDR_2026_PRODUCT_ID]: Object.freeze({
+        productId: STUDIO_DISPLAY_XDR_2026_PRODUCT_ID,
+        modelName: "Apple Studio Display XDR",
+        defaultPnpId: "APPAE3B",
+        minBrightness: 400,
+        maxBrightness: 60000,
+        brightnessInterface: null,
+        reportId: BRIGHTNESS_REPORT_ID,
+        reportLength: BRIGHTNESS_REPORT_LENGTH
+    }),
     [STUDIO_DISPLAY_2026_PRODUCT_ID]: Object.freeze({
         productId: STUDIO_DISPLAY_2026_PRODUCT_ID,
         modelName: "Apple Studio Display",
@@ -67,6 +96,9 @@ const deviceMutexesByKey = new Map()
 const deviceMutexesByObject = new WeakMap()
 const alsInterfaceCacheByKey = new Map()
 const alsInterfaceCacheByObject = new WeakMap()
+const refModeInterfaceCacheByKey = new Map()
+const refModeInterfaceCacheByObject = new WeakMap()
+const refModeCatalogBySerial = new Map()
 const deviceTimeoutCooldownByKey = new Map()
 const deviceTimeoutCooldownByObject = new WeakMap()
 
@@ -92,6 +124,11 @@ function pruneStaleDeviceCaches(activeDevices = []) {
     for (const key of alsInterfaceCacheByKey.keys()) {
         if (!activeKeys.has(key)) {
             alsInterfaceCacheByKey.delete(key)
+        }
+    }
+    for (const key of refModeInterfaceCacheByKey.keys()) {
+        if (!activeKeys.has(key)) {
+            refModeInterfaceCacheByKey.delete(key)
         }
     }
     for (const key of deviceTimeoutCooldownByKey.keys()) {
@@ -182,6 +219,41 @@ function clearCachedAlsSpecs(dev) {
     const key = getDeviceCacheKey(dev)
     if (key) alsInterfaceCacheByKey.delete(key)
     else alsInterfaceCacheByObject.delete(dev)
+}
+
+function getCachedRefModeSpec(dev) {
+    const key = getDeviceCacheKey(dev)
+    if (key) {
+        return refModeInterfaceCacheByKey.has(key) ? refModeInterfaceCacheByKey.get(key) : undefined
+    }
+    return refModeInterfaceCacheByObject.has(dev) ? refModeInterfaceCacheByObject.get(dev) : undefined
+}
+
+function setCachedRefModeSpec(dev, spec) {
+    const key = getDeviceCacheKey(dev)
+    if (key) refModeInterfaceCacheByKey.set(key, spec)
+    else refModeInterfaceCacheByObject.set(dev, spec)
+}
+
+function clearCachedRefModeSpec(dev) {
+    const key = getDeviceCacheKey(dev)
+    if (key) refModeInterfaceCacheByKey.delete(key)
+    else refModeInterfaceCacheByObject.delete(dev)
+}
+
+function getCachedRefModeCatalog(serial) {
+    if (!serial) return null
+    return refModeCatalogBySerial.get(serial) || null
+}
+
+function setCachedRefModeCatalog(serial, presets) {
+    if (!serial || !Array.isArray(presets)) return
+    refModeCatalogBySerial.set(serial, presets)
+}
+
+function clearCachedRefModeCatalog(serial = null) {
+    if (serial) refModeCatalogBySerial.delete(serial)
+    else refModeCatalogBySerial.clear()
 }
 
 function getAppleDisplayProfile(productId) {
@@ -503,6 +575,9 @@ function createFallbackAppleDisplay(dev, profile, existingSerials = [], options 
 
     return {
         withBrightnessInterface,
+        getUsbDevice() {
+            return dev
+        },
         getProductId() {
             return profile.productId
         },
@@ -511,6 +586,12 @@ function createFallbackAppleDisplay(dev, profile, existingSerials = [], options 
         },
         getDefaultPnpId() {
             return profile.defaultPnpId
+        },
+        async getReferenceModes(readOptions = {}) {
+            return readDeviceReferenceModes(dev, { ...options, ...readOptions })
+        },
+        async setReferenceMode(targetIndex, writeOptions = {}) {
+            return setDeviceReferenceMode(dev, targetIndex, { ...options, ...writeOptions })
         },
         async getSerialNumber() {
             const rawSerial = await withBrightnessInterface(display => {
@@ -1062,6 +1143,834 @@ async function readAppleAmbientLightSensors(options = {}) {
     }
 }
 
+function isSupportedReferenceModeAppleDisplay(deviceDescriptor) {
+    return isSupportedAlsAppleDisplay(deviceDescriptor)
+}
+
+function roundTo(value, decimals = 4) {
+    if (!Number.isFinite(value)) return null
+    const factor = Math.pow(10, decimals)
+    return Math.round(value * factor) / factor
+}
+
+function approxEq(a, b, tol = 0.006) {
+    return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= tol
+}
+
+function classifyGamutLabel(primaries, eotfType = 0) {
+    if (!primaries) return null
+    const { rx, ry, gx, gy, bx, by } = primaries
+    if (approxEq(rx, 0.68) && approxEq(ry, 0.32) && approxEq(gx, 0.265) && approxEq(gy, 0.69) && approxEq(bx, 0.15) && approxEq(by, 0.06)) {
+        return "P3"
+    }
+    if (approxEq(rx, 0.64) && approxEq(ry, 0.33) && approxEq(gx, 0.30) && approxEq(gy, 0.60) && approxEq(bx, 0.15) && approxEq(by, 0.06)) {
+        return eotfType === 1 ? "sRGB" : "BT.709"
+    }
+    if (approxEq(rx, 0.63) && approxEq(ry, 0.34) && approxEq(gx, 0.31) && approxEq(gy, 0.595) && approxEq(bx, 0.155) && approxEq(by, 0.07)) {
+        return "BT.601 SMPTE-C"
+    }
+    if (approxEq(rx, 0.64) && approxEq(ry, 0.33) && approxEq(gx, 0.29) && approxEq(gy, 0.60) && approxEq(bx, 0.15) && approxEq(by, 0.06)) {
+        return "BT.601 EBU"
+    }
+    return null
+}
+
+function classifyWhitePointLabel(whitePoint) {
+    if (!whitePoint) return null
+    const { x, y } = whitePoint
+    if (approxEq(x, 0.3127) && approxEq(y, 0.3290)) return "D65"
+    if (approxEq(x, 0.3457) && approxEq(y, 0.3585)) return "D50"
+    if (approxEq(x, 0.3140) && approxEq(y, 0.3510)) return "DCI"
+    return null
+}
+
+function classifyTransferLabel(gamma, eotfType, hdrEnabled, name = "") {
+    if (hdrEnabled && /2084|PQ/i.test(name)) return "ST 2084 (PQ)"
+    if (eotfType === 2) return "BT.1886"
+    if (eotfType === 1) return "sRGB"
+    if (Number.isFinite(gamma) && gamma > 0) {
+        return hdrEnabled ? `Gamma ${gamma} / HDR` : `Gamma ${gamma}`
+    }
+    return hdrEnabled ? "HDR" : null
+}
+
+function formatUuidBytes(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 16) return null
+    const hex = buf.subarray(0, 16).toString("hex")
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function parseReferenceModesHidDescriptor(descriptor) {
+    if (!Buffer.isBuffer(descriptor) || descriptor.length === 0) return null
+
+    let offset = 0
+    let usagePage = 0
+    let reportSize = 0
+    let reportCount = 0
+    let reportId = 0
+    let logicalMax = 0
+    const globalStack = []
+    let localUsages = []
+
+    const featureBitOffsets = new Map()
+    const inputBitOffsets = new Map()
+
+    const spec = {
+        activeReportId: null,
+        activeReportByteLength: 0,
+        defaultIndexByteOffset: 1,
+        activeIndexByteOffset: 5,
+        maxIndex: REFERENCE_MODE_MAX_SLOTS,
+        queryReportId: null,
+        queryReportByteLength: 0,
+        queryIndexByteOffset: 1,
+        presetReportId: null,
+        presetReportByteLength: 0,
+        fields: {},
+        capabilitiesReportId: null,
+        capabilitiesReportByteLength: 0
+    }
+
+    while (offset < descriptor.length) {
+        const prefix = descriptor[offset]
+        if (prefix === 0xfe) {
+            if (offset + 3 > descriptor.length) break
+            const dataSize = descriptor[offset + 1]
+            if (offset + 3 + dataSize > descriptor.length) break
+            offset += 3 + dataSize
+            continue
+        }
+
+        const sizeCode = prefix & 0x03
+        const dataSize = sizeCode === 3 ? 4 : sizeCode
+        const type = (prefix >> 2) & 0x03
+        const tag = (prefix >> 4) & 0x0f
+        if (offset + 1 + dataSize > descriptor.length) break
+
+        let value = 0
+        if (dataSize === 1) value = descriptor[offset + 1]
+        else if (dataSize === 2) value = descriptor.readUInt16LE(offset + 1)
+        else if (dataSize === 4) value = descriptor.readUInt32LE(offset + 1)
+
+        if (type === 1) {
+            if (tag === 0x00) usagePage = value
+            else if (tag === 0x02) logicalMax = value
+            else if (tag === 0x07) reportSize = value
+            else if (tag === 0x08) reportId = value
+            else if (tag === 0x09) reportCount = value
+            else if (tag === 0x0a) globalStack.push({ usagePage, reportSize, reportCount, reportId, logicalMax })
+            else if (tag === 0x0b && globalStack.length > 0) {
+                const popped = globalStack.pop()
+                usagePage = popped.usagePage
+                reportSize = popped.reportSize
+                reportCount = popped.reportCount
+                reportId = popped.reportId
+                logicalMax = popped.logicalMax
+            }
+        } else if (type === 2) {
+            if (tag === 0x00) {
+                const page = dataSize === 4 ? ((value >>> 16) & 0xffff) : usagePage
+                const usage = dataSize === 4 ? (value & 0xffff) : value
+                localUsages.push({ page, usage })
+            }
+        } else if (type === 0) {
+            if (tag === 0x0b) {
+                // Feature item
+                const totalBits = reportSize * reportCount
+                const startBit = featureBitOffsets.has(reportId)
+                    ? featureBitOffsets.get(reportId)
+                    : (reportId > 0 ? 8 : 0)
+
+                if (reportSize > 0 && reportCount > 0 && localUsages.length > 0) {
+                    const u = localUsages[0]
+                    if (u.page === HID_USAGE_PAGE_APPLE_REFERENCE_MODES) {
+                        const byteOffset = startBit >> 3
+                        const byteLength = totalBits >> 3
+                        if (u.usage === HID_USAGE_APPLE_REF_DEFAULT_INDEX) {
+                            spec.activeReportId = reportId
+                            spec.defaultIndexByteOffset = byteOffset
+                            if (logicalMax > 0) spec.maxIndex = logicalMax
+                        } else if (u.usage === HID_USAGE_APPLE_REF_ACTIVE_INDEX) {
+                            spec.activeReportId = reportId
+                            spec.activeIndexByteOffset = byteOffset
+                            if (logicalMax > 0) spec.maxIndex = logicalMax
+                        } else if (u.usage === HID_USAGE_APPLE_REF_QUERY_INDEX) {
+                            spec.queryReportId = reportId
+                            spec.queryIndexByteOffset = byteOffset
+                            if (logicalMax > 0) spec.maxIndex = logicalMax
+                        } else if (
+                            u.usage === HID_USAGE_APPLE_REF_WRITABLE ||
+                            u.usage === HID_USAGE_APPLE_REF_VALID ||
+                            u.usage === HID_USAGE_APPLE_REF_NAME ||
+                            u.usage === HID_USAGE_APPLE_REF_DESCRIPTION ||
+                            u.usage === HID_USAGE_APPLE_REF_LUMINANCE_LEN ||
+                            u.usage === HID_USAGE_APPLE_REF_LUMINANCE_BLOB ||
+                            u.usage === HID_USAGE_APPLE_REF_COLORIMETRY_LEN ||
+                            u.usage === HID_USAGE_APPLE_REF_COLORIMETRY_BLOB ||
+                            u.usage === HID_USAGE_APPLE_REF_UUID
+                        ) {
+                            spec.presetReportId = reportId
+                            spec.fields[u.usage] = { byteOffset, byteLength }
+                        }
+                    }
+                }
+                featureBitOffsets.set(reportId, startBit + totalBits)
+            } else if (tag === 0x08) {
+                // Input item
+                const totalBits = reportSize * reportCount
+                const startBit = inputBitOffsets.has(reportId)
+                    ? inputBitOffsets.get(reportId)
+                    : (reportId > 0 ? 8 : 0)
+
+                if (reportSize === 64 && reportCount === 1 && localUsages.length > 0) {
+                    const u = localUsages[0]
+                    if (u.page === HID_USAGE_PAGE_APPLE_SENSOR_VENDOR && u.usage === HID_USAGE_APPLE_CAPABILITIES_NITS) {
+                        spec.capabilitiesReportId = reportId
+                    }
+                }
+                inputBitOffsets.set(reportId, startBit + totalBits)
+            }
+            localUsages = []
+        }
+
+        offset += 1 + dataSize
+    }
+
+    if (!spec.activeReportId || !spec.queryReportId || !spec.presetReportId) {
+        return null
+    }
+
+    spec.activeReportByteLength = Math.ceil((featureBitOffsets.get(spec.activeReportId) || 72) / 8)
+    spec.queryReportByteLength = Math.ceil((featureBitOffsets.get(spec.queryReportId) || 40) / 8)
+    spec.presetReportByteLength = Math.ceil((featureBitOffsets.get(spec.presetReportId) || 10392) / 8)
+    if (spec.capabilitiesReportId) {
+        spec.capabilitiesReportByteLength = Math.ceil((inputBitOffsets.get(spec.capabilitiesReportId) || 72) / 8)
+    }
+
+    return spec
+}
+
+function parseReferenceModeCapabilitiesReport(buffer) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 9) return null
+    const peakNits = buffer.readUInt32LE(1)
+    const sustainedNits = buffer.readUInt32LE(5)
+    if (!Number.isFinite(peakNits) || peakNits <= 0) return null
+    return { peakNits, sustainedNits }
+}
+
+function buildActiveReferenceModeReport(currentReport, targetIndex, spec = null) {
+    const reportId = spec?.activeReportId ?? 0x03
+    const reportLength = spec?.activeReportByteLength || 9
+    const activeOffset = spec?.activeIndexByteOffset ?? 5
+    const maxIndex = spec?.maxIndex ?? REFERENCE_MODE_MAX_SLOTS
+
+    const numericIndex = Number(targetIndex)
+    if (!Number.isInteger(numericIndex) || numericIndex < 0 || numericIndex > maxIndex) {
+        throw new RangeError(`Invalid Apple Reference Mode index ${targetIndex} (expected integer 0..${maxIndex})`)
+    }
+
+    const bytes = Buffer.alloc(reportLength)
+    if (Buffer.isBuffer(currentReport) && currentReport.length > 0) {
+        currentReport.copy(bytes, 0, 0, Math.min(reportLength, currentReport.length))
+    }
+    bytes[0] = reportId
+    bytes.writeUInt32LE(numericIndex, activeOffset)
+    return bytes
+}
+
+function buildQueryReferenceModeReport(queryIndex, spec = null) {
+    const reportId = spec?.queryReportId ?? 0x04
+    const reportLength = spec?.queryReportByteLength || 5
+    const queryOffset = spec?.queryIndexByteOffset ?? 1
+    const maxIndex = spec?.maxIndex ?? REFERENCE_MODE_MAX_SLOTS
+
+    const numericIndex = Number(queryIndex)
+    if (!Number.isInteger(numericIndex) || numericIndex < 0 || numericIndex > maxIndex) {
+        throw new RangeError(`Invalid Apple Reference Mode query index ${queryIndex} (expected integer 0..${maxIndex})`)
+    }
+
+    const bytes = Buffer.alloc(reportLength)
+    bytes[0] = reportId
+    bytes.writeUInt32LE(numericIndex, queryOffset)
+    return bytes
+}
+
+function parseReferenceModeReport5(buffer, index, spec = null) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 16) {
+        throw new Error(`Invalid Apple Reference Mode preset report (length ${buffer?.length ?? 0})`)
+    }
+
+    const fields = spec?.fields || {}
+    const writableOff = fields[HID_USAGE_APPLE_REF_WRITABLE]?.byteOffset ?? 1
+    const validOff = fields[HID_USAGE_APPLE_REF_VALID]?.byteOffset ?? 2
+    const nameField = fields[HID_USAGE_APPLE_REF_NAME] || { byteOffset: 3, byteLength: 256 }
+    const descField = fields[HID_USAGE_APPLE_REF_DESCRIPTION] || { byteOffset: 259, byteLength: 764 }
+    const lumField = fields[HID_USAGE_APPLE_REF_LUMINANCE_BLOB] || { byteOffset: 1025, byteLength: 64 }
+    const colField = fields[HID_USAGE_APPLE_REF_COLORIMETRY_BLOB] || { byteOffset: 1091, byteLength: 192 }
+    const uuidField = fields[HID_USAGE_APPLE_REF_UUID] || { byteOffset: 1283, byteLength: 16 }
+
+    const writable = buffer[writableOff] === 1
+    const valid = buffer[validOff] === 1
+    const name = buffer.length >= nameField.byteOffset + nameField.byteLength
+        ? buffer.subarray(nameField.byteOffset, nameField.byteOffset + nameField.byteLength).toString("utf16le").replace(/\0+$/, "").trim()
+        : ""
+    const description = buffer.length >= descField.byteOffset + descField.byteLength
+        ? buffer.subarray(descField.byteOffset, descField.byteOffset + descField.byteLength).toString("utf16le").replace(/\0+$/, "").trim()
+        : ""
+    const uuid = buffer.length >= uuidField.byteOffset + uuidField.byteLength
+        ? formatUuidBytes(buffer.subarray(uuidField.byteOffset, uuidField.byteOffset + uuidField.byteLength))
+        : null
+
+    let minNits = null
+    let maxNits = null
+    let defaultNits = null
+    let sustainedRefNits = null
+    let recommendedLux = null
+    let brightnessLocked = false
+
+    if (buffer.length >= lumField.byteOffset + lumField.byteLength) {
+        const blobB = buffer.subarray(lumField.byteOffset, lumField.byteOffset + lumField.byteLength)
+        const isPopulatedBlobB = blobB[0] !== 0xff && blobB[0] !== 0x00
+        if (isPopulatedBlobB && blobB.length >= 42) {
+            const luxRaw = blobB.readFloatBE(8)
+            const minRaw = blobB.readFloatBE(16)
+            const maxRaw = blobB.readFloatBE(20)
+            const defRaw = blobB.readFloatBE(24)
+            const refRaw = blobB.readFloatBE(38)
+
+            if (Number.isFinite(luxRaw) && luxRaw > 0) recommendedLux = roundTo(luxRaw, 2)
+            if (Number.isFinite(minRaw) && minRaw >= 0) minNits = roundTo(minRaw, 1)
+            if (Number.isFinite(maxRaw) && maxRaw >= 0) maxNits = roundTo(maxRaw, 1)
+            if (Number.isFinite(defRaw) && defRaw >= 0) defaultNits = roundTo(defRaw, 1)
+            if (Number.isFinite(refRaw) && refRaw >= 0) sustainedRefNits = roundTo(refRaw, 1)
+
+            const lockFlags = blobB[4] === 1 || blobB[37] === 1
+            const fixedRange = minNits !== null && maxNits !== null && minNits === maxNits
+            brightnessLocked = Boolean(lockFlags || fixedRange)
+        }
+    }
+
+    let primaries = null
+    let whitePoint = null
+    let gamma = null
+    let eotfType = 0
+    let peakNits = null
+    let sdrNits = null
+    let minLuminanceNits = null
+    let hdrEnabled = false
+
+    if (buffer.length >= colField.byteOffset + colField.byteLength) {
+        const blobD = buffer.subarray(colField.byteOffset, colField.byteOffset + colField.byteLength)
+        const isPopulatedBlobD = blobD[0] !== 0xff && blobD[0] !== 0x00
+        if (isPopulatedBlobD && blobD.length >= 137) {
+            const rx = roundTo(blobD.readFloatBE(4), 4)
+            const ry = roundTo(blobD.readFloatBE(8), 4)
+            const gx = roundTo(blobD.readFloatBE(12), 4)
+            const gy = roundTo(blobD.readFloatBE(16), 4)
+            const bx = roundTo(blobD.readFloatBE(20), 4)
+            const by = roundTo(blobD.readFloatBE(24), 4)
+            const wx = roundTo(blobD.readFloatBE(28), 4)
+            const wy = roundTo(blobD.readFloatBE(32), 4)
+
+            if (rx !== null && ry !== null && gx !== null && gy !== null && bx !== null && by !== null) {
+                primaries = { rx, ry, gx, gy, bx, by }
+            }
+            if (wx !== null && wy !== null) {
+                whitePoint = { x: wx, y: wy }
+            }
+
+            const gammaRaw = blobD.readFloatBE(40)
+            if (Number.isFinite(gammaRaw) && gammaRaw > 0 && gammaRaw < 10) {
+                gamma = roundTo(gammaRaw, 2)
+            }
+            eotfType = blobD[100]
+
+            const peakRaw = blobD.readFloatBE(112)
+            const sdrRaw = blobD.readFloatBE(120)
+            const minLumRaw = blobD.readFloatBE(128)
+            if (Number.isFinite(peakRaw) && peakRaw > 0) peakNits = roundTo(peakRaw, 1)
+            if (Number.isFinite(sdrRaw) && sdrRaw > 0) sdrNits = roundTo(sdrRaw, 1)
+            if (Number.isFinite(minLumRaw) && minLumRaw >= 0) minLuminanceNits = roundTo(minLumRaw, 6)
+            hdrEnabled = blobD[136] === 1
+        }
+    }
+
+    const gamutLabel = classifyGamutLabel(primaries, eotfType)
+    const whitePointLabel = classifyWhitePointLabel(whitePoint)
+    const transferLabel = classifyTransferLabel(gamma, eotfType, hdrEnabled, name)
+
+    return {
+        index,
+        writable,
+        valid,
+        factory: !writable && valid,
+        name,
+        description,
+        uuid,
+        brightnessLocked,
+        minNits,
+        maxNits,
+        defaultNits,
+        sustainedRefNits,
+        recommendedLux,
+        primaries,
+        whitePoint,
+        gamma,
+        eotfType,
+        peakNits,
+        sdrNits,
+        minLuminanceNits,
+        hdrEnabled,
+        gamutLabel,
+        whitePointLabel,
+        transferLabel
+    }
+}
+
+function isEmptyUnallocatedReferenceSlot(parsed) {
+    return Boolean(parsed && !parsed.valid && !parsed.writable && !parsed.name)
+}
+
+function resolveReferenceModePreset(presets, target) {
+    if (!Array.isArray(presets) || presets.length === 0) return null
+    if (target === null || target === undefined || target === "") return null
+
+    if (typeof target === "object") {
+        if (target.uuid) {
+            const byUuid = resolveReferenceModePreset(presets, target.uuid)
+            if (byUuid) return byUuid
+        }
+        if (target.index !== undefined && target.index !== null) {
+            return resolveReferenceModePreset(presets, target.index)
+        }
+        return null
+    }
+
+    const str = String(target).trim()
+    if (!str) return null
+    const lower = str.toLowerCase()
+    const uuidMatch = presets.find(p => typeof p?.uuid === "string" && p.uuid.toLowerCase() === lower)
+    if (uuidMatch) return uuidMatch
+
+    if (/^\d+$/.test(str)) {
+        const numeric = parseInt(str, 10)
+        return presets.find(p => p?.index === numeric) || null
+    }
+
+    const nameMatch = presets.find(p => typeof p?.name === "string" && p.name.toLowerCase() === lower)
+    return nameMatch || null
+}
+
+async function discoverReferenceModeSpec(dev, log = console.log) {
+    if (isDeviceInTimeoutCooldown(dev)) return null
+
+    const interfaces = Array.isArray(dev.interfaces) ? dev.interfaces : []
+    const hidInterfaces = interfaces.filter(iface => iface?.descriptor?.bInterfaceClass === USB_CLASS_HID)
+    let consecutiveTimeouts = 0
+
+    for (const candidate of hidInterfaces) {
+        const ifaceNumber = typeof candidate.interfaceNumber === "number"
+            ? candidate.interfaceNumber
+            : candidate.descriptor?.bInterfaceNumber
+        if (typeof ifaceNumber !== "number") continue
+
+        let claimed = false
+        try {
+            candidate.claim()
+            claimed = true
+
+            const reportDescLength = getHidReportDescriptorLength(candidate.descriptor?.extra)
+            const reportDesc = await controlTransferAsync(
+                dev,
+                0x81,
+                USB_REQUEST_GET_DESCRIPTOR,
+                (USB_DESCRIPTOR_TYPE_REPORT << 8),
+                ifaceNumber,
+                reportDescLength
+            )
+            consecutiveTimeouts = 0
+
+            const parsed = parseReferenceModesHidDescriptor(reportDesc)
+            if (parsed) {
+                clearDeviceTimeoutCooldown(dev)
+                return { interfaceNumber: ifaceNumber, ...parsed }
+            }
+        } catch (e) {
+            log(`Apple Reference Mode HID probe failed on interface ${ifaceNumber}`, e)
+            if (isLibusbTimeoutError(e)) {
+                consecutiveTimeouts++
+                if (consecutiveTimeouts >= CONSECUTIVE_HID_TIMEOUT_ABORT) {
+                    markDeviceTimeoutCooldown(dev)
+                    log("Apple Reference Mode USB HID control pipe timed out repeatedly; aborting remaining interface probes.")
+                    break
+                }
+            } else {
+                consecutiveTimeouts = 0
+            }
+        } finally {
+            if (claimed) {
+                try {
+                    await releaseInterfaceAsync(candidate)
+                } catch (e) {
+                    log(`Apple Reference Mode interface ${ifaceNumber} release failed`, e)
+                }
+            }
+        }
+    }
+
+    return null
+}
+
+async function withReferenceModeInterface(dev, options, callback) {
+    const log = options.log || console.log
+    const runExclusive = options.mutex || getDeviceMutex(dev)
+
+    if (isDeviceInTimeoutCooldown(dev)) {
+        return null
+    }
+
+    return runExclusive(async () => {
+        let opened = false
+        let iface = null
+        try {
+            dev.open()
+            opened = true
+
+            let spec = options.skipCache ? undefined : getCachedRefModeSpec(dev)
+            if (spec === undefined) {
+                spec = await discoverReferenceModeSpec(dev, log)
+                if (!options.skipCache && !isDeviceInTimeoutCooldown(dev)) {
+                    setCachedRefModeSpec(dev, spec)
+                }
+            }
+            if (!spec) return null
+
+            iface = dev.interface(spec.interfaceNumber)
+            iface.claim()
+            return await callback(dev, spec)
+        } catch (e) {
+            clearCachedRefModeSpec(dev)
+            throw e
+        } finally {
+            if (iface) {
+                try {
+                    await releaseInterfaceAsync(iface)
+                } catch (e) {
+                    log("Apple Reference Mode interface release failed", e)
+                }
+            }
+            if (opened) {
+                try {
+                    dev.close()
+                } catch (e) {}
+            }
+        }
+    })
+}
+
+async function readReferenceModeSlotOnInterface(dev, spec, slotIndex) {
+    const queryBuf = buildQueryReferenceModeReport(slotIndex, spec)
+    await controlTransferAsync(
+        dev,
+        HID_REQUEST_TYPE_CLASS_INTERFACE,
+        HID_SET_REPORT,
+        HID_REPORT_TYPE_FEATURE | spec.queryReportId,
+        spec.interfaceNumber,
+        queryBuf
+    )
+    const rawPreset = await controlTransferAsync(
+        dev,
+        0x80 | HID_REQUEST_TYPE_CLASS_INTERFACE,
+        HID_GET_REPORT,
+        HID_REPORT_TYPE_FEATURE | spec.presetReportId,
+        spec.interfaceNumber,
+        spec.presetReportByteLength
+    )
+    return parseReferenceModeReport5(rawPreset, slotIndex, spec)
+}
+
+async function readDeviceReferenceModes(dev, options = {}) {
+    const log = options.log || console.log
+    const serial = options.serial || null
+    const enumerateAll = Boolean(options.enumerateAll)
+    const shouldAbort = typeof options.shouldAbort === "function" ? options.shouldAbort : null
+
+    if (isDeviceInTimeoutCooldown(dev)) return null
+
+    // Step 1: Read active index (R3), current query selector (R4), optional capabilities (R6),
+    // and active preset (R5) if not already cached for this serial.
+    let activeState = null
+    try {
+        activeState = await withReferenceModeInterface(dev, options, async (display, spec) => {
+            const r3 = await controlTransferAsync(
+                display,
+                0x80 | HID_REQUEST_TYPE_CLASS_INTERFACE,
+                HID_GET_REPORT,
+                HID_REPORT_TYPE_FEATURE | spec.activeReportId,
+                spec.interfaceNumber,
+                spec.activeReportByteLength
+            )
+            const defaultIndex = r3.readUInt32LE(spec.defaultIndexByteOffset)
+            const activeIndex = r3.readUInt32LE(spec.activeIndexByteOffset)
+
+            let capabilities = null
+            if (spec.capabilitiesReportId) {
+                try {
+                    const r6 = await controlTransferAsync(
+                        display,
+                        0x80 | HID_REQUEST_TYPE_CLASS_INTERFACE,
+                        HID_GET_REPORT,
+                        HID_REPORT_TYPE_INPUT | spec.capabilitiesReportId,
+                        spec.interfaceNumber,
+                        spec.capabilitiesReportByteLength
+                    )
+                    capabilities = parseReferenceModeCapabilitiesReport(r6)
+                } catch (e) {
+                    // Capabilities Input Report 0x06 is optional
+                }
+            }
+
+            let initialR4 = null
+            try {
+                initialR4 = await controlTransferAsync(
+                    display,
+                    0x80 | HID_REQUEST_TYPE_CLASS_INTERFACE,
+                    HID_GET_REPORT,
+                    HID_REPORT_TYPE_FEATURE | spec.queryReportId,
+                    spec.interfaceNumber,
+                    spec.queryReportByteLength
+                )
+            } catch (e) {}
+
+            const cachedPresets = (!enumerateAll && !options.skipCatalogCache) ? getCachedRefModeCatalog(serial) : null
+            let activePreset = cachedPresets ? cachedPresets.find(p => p.index === activeIndex) || null : null
+
+            if (!activePreset) {
+                activePreset = await readReferenceModeSlotOnInterface(display, spec, activeIndex)
+                if (initialR4 && !enumerateAll) {
+                    try {
+                        await controlTransferAsync(
+                            display,
+                            HID_REQUEST_TYPE_CLASS_INTERFACE,
+                            HID_SET_REPORT,
+                            HID_REPORT_TYPE_FEATURE | spec.queryReportId,
+                            spec.interfaceNumber,
+                            initialR4
+                        )
+                    } catch (e) {}
+                }
+            }
+
+            return {
+                spec,
+                defaultIndex,
+                activeIndex,
+                activePreset,
+                cachedPresets,
+                capabilities,
+                initialR4
+            }
+        })
+    } catch (e) {
+        log("Apple Reference Mode read failed", e)
+        return null
+    }
+
+    if (!activeState) return null
+
+    if (!enumerateAll) {
+        const presets = Array.isArray(activeState.cachedPresets) && activeState.cachedPresets.length > 0
+            ? activeState.cachedPresets
+            : (activeState.activePreset && activeState.activePreset.valid ? [activeState.activePreset] : [])
+        return {
+            supported: true,
+            defaultIndex: activeState.defaultIndex,
+            activeIndex: activeState.activeIndex,
+            activePreset: activeState.activePreset,
+            presets,
+            catalogComplete: Boolean(activeState.cachedPresets && activeState.cachedPresets.length > 0),
+            capabilities: activeState.capabilities
+        }
+    }
+
+    // Step 2: Full preset catalog enumeration (slots 0..maxIndex, stopping at first unallocated slot).
+    // Yield between slots when requested so brightness sliders or ALS aren't starved during the ~10s scan.
+    const maxSlots = activeState.spec.maxIndex ?? REFERENCE_MODE_MAX_SLOTS
+    const presets = []
+    let completed = true
+
+    const readOneSlot = async (slotIndex) => {
+        if (options.yieldBetweenSlots === false) {
+            return null // handled in single-session mode below
+        }
+        return withReferenceModeInterface(dev, options, async (display, spec) => {
+            return readReferenceModeSlotOnInterface(display, spec, slotIndex)
+        })
+    }
+
+    if (options.yieldBetweenSlots === false) {
+        try {
+            await withReferenceModeInterface(dev, options, async (display, spec) => {
+                for (let idx = 0; idx <= maxSlots; idx++) {
+                    if (shouldAbort && shouldAbort()) {
+                        completed = false
+                        break
+                    }
+                    const parsed = await readReferenceModeSlotOnInterface(display, spec, idx)
+                    if (isEmptyUnallocatedReferenceSlot(parsed)) break
+                    if (parsed.valid && parsed.name) {
+                        presets.push(parsed)
+                    }
+                }
+                if (activeState.initialR4) {
+                    try {
+                        await controlTransferAsync(
+                            display,
+                            HID_REQUEST_TYPE_CLASS_INTERFACE,
+                            HID_SET_REPORT,
+                            HID_REPORT_TYPE_FEATURE | spec.queryReportId,
+                            spec.interfaceNumber,
+                            activeState.initialR4
+                        )
+                    } catch (e) {}
+                }
+            })
+        } catch (e) {
+            log("Apple Reference Mode catalog scan failed", e)
+            completed = false
+        }
+    } else {
+        for (let idx = 0; idx <= maxSlots; idx++) {
+            if (shouldAbort && shouldAbort()) {
+                completed = false
+                break
+            }
+            let parsed = null
+            try {
+                parsed = await readOneSlot(idx)
+            } catch (e) {
+                log(`Apple Reference Mode slot ${idx} read failed`, e)
+                completed = false
+                break
+            }
+            if (!parsed || isEmptyUnallocatedReferenceSlot(parsed)) break
+            if (parsed.valid && parsed.name) {
+                presets.push(parsed)
+            }
+        }
+        if (activeState.initialR4 && (!shouldAbort || !shouldAbort())) {
+            try {
+                await withReferenceModeInterface(dev, options, async (display, spec) => {
+                    await controlTransferAsync(
+                        display,
+                        HID_REQUEST_TYPE_CLASS_INTERFACE,
+                        HID_SET_REPORT,
+                        HID_REPORT_TYPE_FEATURE | spec.queryReportId,
+                        spec.interfaceNumber,
+                        activeState.initialR4
+                    )
+                })
+            } catch (e) {}
+        }
+    }
+
+    if (completed && presets.length > 0 && serial) {
+        setCachedRefModeCatalog(serial, presets)
+    }
+
+    const activePreset = presets.find(p => p.index === activeState.activeIndex) || activeState.activePreset
+    return {
+        supported: true,
+        defaultIndex: activeState.defaultIndex,
+        activeIndex: activeState.activeIndex,
+        activePreset,
+        presets: presets.length > 0 ? presets : (activePreset ? [activePreset] : []),
+        catalogComplete: completed && presets.length > 0,
+        capabilities: activeState.capabilities
+    }
+}
+
+async function setDeviceReferenceMode(dev, targetIndex, options = {}) {
+    const result = await withReferenceModeInterface(dev, options, async (display, spec) => {
+        const currentReport = await controlTransferAsync(
+            display,
+            0x80 | HID_REQUEST_TYPE_CLASS_INTERFACE,
+            HID_GET_REPORT,
+            HID_REPORT_TYPE_FEATURE | spec.activeReportId,
+            spec.interfaceNumber,
+            spec.activeReportByteLength
+        )
+        const previousIndex = currentReport.readUInt32LE(spec.activeIndexByteOffset)
+        const updatedReport = buildActiveReferenceModeReport(currentReport, targetIndex, spec)
+        await controlTransferAsync(
+            display,
+            HID_REQUEST_TYPE_CLASS_INTERFACE,
+            HID_SET_REPORT,
+            HID_REPORT_TYPE_FEATURE | spec.activeReportId,
+            spec.interfaceNumber,
+            updatedReport
+        )
+        return { previousIndex, targetIndex: Number(targetIndex) }
+    })
+
+    if (!result) {
+        throw new Error("Apple display does not expose a Reference Mode HID interface (Usage Page 0xFF20)")
+    }
+
+    // Clear cached interface specs since Pro Display XDR re-enumerates USB after switching modes.
+    clearCachedRefModeSpec(dev)
+    clearCachedAlsSpecs(dev)
+    return result
+}
+
+async function findAppleUsbDeviceBySerial(serial, options = {}) {
+    const log = options.log || console.log
+    try {
+        const usb = options.usb || require("usb")
+        const allDevices = usb.getDeviceList()
+        pruneStaleDeviceCaches(allDevices)
+        const candidates = allDevices.filter(dev => isSupportedReferenceModeAppleDisplay(dev?.deviceDescriptor))
+        if (!serial) return candidates[0] || null
+
+        for (const dev of candidates) {
+            const runExclusive = options.mutex || getDeviceMutex(dev)
+            const devSerial = await runExclusive(async () => {
+                let opened = false
+                try {
+                    dev.open()
+                    opened = true
+                    const raw = await getStringDescriptorAsync(dev, dev.deviceDescriptor.iSerialNumber)
+                    return typeof raw === "string" ? raw.replace(/\0/g, "").trim() : ""
+                } catch (e) {
+                    return ""
+                } finally {
+                    if (opened) {
+                        try { dev.close() } catch (e) {}
+                    }
+                }
+            })
+            if (devSerial === serial) return dev
+        }
+    } catch (e) {
+        log("findAppleUsbDeviceBySerial failed", e)
+    }
+    return null
+}
+
+async function readAppleReferenceModesBySerial(serial, options = {}) {
+    const dev = await findAppleUsbDeviceBySerial(serial, options)
+    if (!dev) return null
+    return readDeviceReferenceModes(dev, { ...options, serial })
+}
+
+async function setAppleReferenceModeBySerial(serial, targetIndex, options = {}) {
+    const dev = await findAppleUsbDeviceBySerial(serial, options)
+    if (!dev) {
+        throw new Error(`Apple display with serial ${serial || "(unknown)"} not found on USB bus`)
+    }
+    return setDeviceReferenceMode(dev, targetIndex, options)
+}
+
 function getFallbackAppleDisplays(existingSerials = [], options = {}) {
     const log = options.log || console.log
     try {
@@ -1111,6 +2020,10 @@ function matchesExpectedAppleModel(monitor, displayInfo = {}) {
 
     const pnpId = getMonitorPnpId(monitor)
     const normalizedName = normalizeDisplayName(monitor?.name)
+    const isStudioXDR = productId === STUDIO_DISPLAY_XDR_2026_PRODUCT_ID || normalizedModel.includes("studiodisplayxdr")
+    if (isStudioXDR && normalizedName.includes("studiodisplayxdr")) {
+        return true
+    }
     return normalizedName.includes("studiodisplay") || (pnpId.startsWith("APPAE") && pnpId !== "APPAE2D")
 }
 
@@ -1165,6 +2078,23 @@ module.exports = {
     HID_USAGE_SENSOR_DATA_CHROMA_Y,
     HID_USAGE_PAGE_VESA_VIRTUAL_CONTROLS,
     HID_USAGE_BRIGHTNESS,
+    HID_USAGE_PAGE_APPLE_REFERENCE_MODES,
+    HID_USAGE_APPLE_REF_COLLECTION,
+    HID_USAGE_APPLE_REF_DEFAULT_INDEX,
+    HID_USAGE_APPLE_REF_ACTIVE_INDEX,
+    HID_USAGE_APPLE_REF_QUERY_INDEX,
+    HID_USAGE_APPLE_REF_WRITABLE,
+    HID_USAGE_APPLE_REF_VALID,
+    HID_USAGE_APPLE_REF_NAME,
+    HID_USAGE_APPLE_REF_DESCRIPTION,
+    HID_USAGE_APPLE_REF_LUMINANCE_LEN,
+    HID_USAGE_APPLE_REF_LUMINANCE_BLOB,
+    HID_USAGE_APPLE_REF_COLORIMETRY_LEN,
+    HID_USAGE_APPLE_REF_COLORIMETRY_BLOB,
+    HID_USAGE_APPLE_REF_UUID,
+    HID_USAGE_APPLE_CAPABILITIES_NITS,
+    REFERENCE_MODE_MAX_SLOTS,
+    REFERENCE_MODE_SWITCH_SETTLE_MS,
     BRIGHTNESS_REPORT_ID,
     BRIGHTNESS_REPORT_LENGTH,
     APPLE_DISPLAY_PROFILES,
@@ -1175,9 +2105,13 @@ module.exports = {
     isLibusbTimeoutError,
     isDeviceInTimeoutCooldown,
     clearDeviceTimeoutCooldown,
+    getCachedRefModeCatalog,
+    setCachedRefModeCatalog,
+    clearCachedRefModeCatalog,
     getAppleDisplayProfile,
     isSupportedFallbackAppleDisplay,
     isSupportedAlsAppleDisplay,
+    isSupportedReferenceModeAppleDisplay,
     percentToRawBrightness,
     rawBrightnessToPercent,
     buildBrightnessReport,
@@ -1189,6 +2123,19 @@ module.exports = {
     parseAmbientLightHidDescriptor,
     parseAmbientLightReport,
     selectAmbientLightLux,
+    parseReferenceModesHidDescriptor,
+    parseReferenceModeCapabilitiesReport,
+    buildActiveReferenceModeReport,
+    buildQueryReferenceModeReport,
+    parseReferenceModeReport5,
+    isEmptyUnallocatedReferenceSlot,
+    resolveReferenceModePreset,
+    discoverReferenceModeSpec,
+    readDeviceReferenceModes,
+    setDeviceReferenceMode,
+    findAppleUsbDeviceBySerial,
+    readAppleReferenceModesBySerial,
+    setAppleReferenceModeBySerial,
     discoverAndClaimBrightnessInterface,
     createFallbackAppleDisplay,
     getFallbackAppleDisplays,

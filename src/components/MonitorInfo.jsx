@@ -132,6 +132,9 @@ export default function MonitorInfo(props) {
                 <br />{T.t("SETTINGS_MONITORS_DETAILS_MAX_BRIGHTNESS")}: <b>{(monitor.type !== "ddcci" && monitor.type !== "software" && monitor.type !== "studio-display" ? T.t("GENERIC_NOT_SUPPORTED") : monitor.brightnessMax)}</b>
                 <br />{T.t("SETTINGS_MONITORS_DETAILS_BRIGHTNESS_NORMALIZATION")}: <b>{(monitor.type == "none" ? T.t("GENERIC_NOT_SUPPORTED") : monitor.min + " - " + monitor.max)}</b>
                 <br />{T.t("SETTINGS_MONITORS_DETAILS_HDR")}: <b>{getHDRSummary(monitor, T)}</b>
+                {monitor.referenceModes?.supported && monitor.referenceModes.activePreset?.name ? (
+                    <><br />{T.t("SETTINGS_REF_MODE_DETAIL_LABEL")}: <b>{monitor.referenceModes.activePreset.name}</b></>
+                ) : null}
             </p>
             {extraHTML}
         </div>

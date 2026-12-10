@@ -248,6 +248,14 @@ ipc.on('request-height', () => {
     ipc.send('panel-height', window.document.getElementById("panel").offsetHeight)
 })
 
+ipc.on('reference-mode-status', (event, status) => {
+    window.referenceModeStatus = status || null
+    window.dispatchEvent(new CustomEvent('referenceModeStatusUpdated', {
+        detail: status || null
+    }))
+    shouldSendHeightUpdate()
+})
+
 // Whether sliders are locked while the list of displays may change
 ipc.on('sliders-locked', (event, newValue) => {
     window.slidersLocked = newValue
@@ -456,6 +464,14 @@ window.settings = {}
 window.jsVars = getArgumentVars()
 window.slidersLocked = getArgumentVars().slidersLocked
 window.isAppX = (getArgumentVars().appName == "twinkle-tray-appx" ? true : false)
+
+window.setReferenceMode = (monitor, index, uuid = null, name = "") => {
+    ipc.send("set-reference-mode", { monitor, index, uuid, name })
+}
+window.refreshReferenceModes = (monitor = null) => {
+    ipc.send("refresh-reference-modes", { monitor })
+}
+window.referenceModeStatus = null
 
 window.addEventListener("set-volume", e => {
     if (!window.showPanel) return;

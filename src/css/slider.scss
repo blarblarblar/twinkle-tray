@@ -219,7 +219,8 @@
     }
 }
 
-[data-sliders-locked="true"] .monitor-item .input--range {
+[data-sliders-locked="true"] .monitor-item .input--range,
+.monitor-item .input--range[data-disabled="true"] {
     pointer-events: none;
     opacity: 0.35;
 }
