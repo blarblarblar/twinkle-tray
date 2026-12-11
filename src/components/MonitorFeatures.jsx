@@ -219,7 +219,7 @@ export default function MonitorFeatures(props) {
 
             extraHTML.push(
                 <SettingsOption
-                    className="monitor-feature-item"
+                    className="monitor-feature-item apple-ref-mode-option"
                     key="apple-reference-modes"
                     icon="E790"
                     title={`${T.t("SETTINGS_REF_MODE_TITLE")}${capsSummary}`}

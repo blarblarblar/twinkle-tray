@@ -2,6 +2,7 @@
 
 const VALID_TASKBAR_POSITIONS = new Set(["BOTTOM", "TOP", "LEFT", "RIGHT"]);
 const VALID_TRAY_ICONS = new Set(["icon", "mdl2", "fluent"]);
+const MUELLE_DOCK_OVERLAY_CLEARANCE = 112;
 
 function getWorkAreaInsets(bounds, workArea) {
   if (!bounds || !workArea) {
@@ -272,6 +273,48 @@ function computePanelBounds({
   };
 }
 
+function computeOverlayBounds({
+  bounds,
+  workArea,
+  panelWidth,
+  panelHeight,
+  taskbarEnv = null,
+  taskbarPosition = null,
+  detectedTaskbarHide = false,
+  detectedTaskbarHeight = 0,
+  overrideTaskbarGap = false
+}) {
+  const insets = getWorkAreaInsets(bounds, workArea);
+  const taskbarActuallyHidden = bounds.height === workArea.height;
+  const isMuelleTopShell =
+    isRestrictedTrayHostEnvironment({ taskbarEnv, bounds, workArea }) ||
+    (taskbarPosition === "TOP" && insets.bottom < 18);
+
+  let gap = 0;
+  if (taskbarActuallyHidden && detectedTaskbarHide) {
+    gap = Number.isFinite(detectedTaskbarHeight) ? detectedTaskbarHeight : 0;
+  }
+  if (isMuelleTopShell && insets.bottom < 18) {
+    // Muelle's floating bottom dock does not reserve a Win32 AppBar bottom inset;
+    // lift the bottom-center OSD cleanly above the dock.
+    gap = Math.max(gap, MUELLE_DOCK_OVERLAY_CLEARANCE);
+  }
+  if (typeof overrideTaskbarGap === "number" && Number.isFinite(overrideTaskbarGap)) {
+    gap = overrideTaskbarGap;
+  }
+
+  const workBottom = workArea.y + workArea.height;
+  const x = Math.round(workArea.x + ((workArea.width - panelWidth) / 2));
+  const y = Math.round(clamp(workBottom - panelHeight - gap, workArea.y, Math.max(workArea.y, workBottom - panelHeight)));
+
+  return {
+    width: Math.round(panelWidth),
+    height: Math.round(panelHeight),
+    x,
+    y
+  };
+}
+
 function resolveTrayIconDescriptor({
   settingsIcon = "icon",
   systemUsesLightTheme,
@@ -297,10 +340,12 @@ function resolveTrayIconDescriptor({
 }
 
 module.exports = {
+  MUELLE_DOCK_OVERLAY_CLEARANCE,
   getWorkAreaInsets,
   isPointInsideRect,
   isRestrictedTrayHostEnvironment,
   resolveTaskbarLayout,
   computePanelBounds,
+  computeOverlayBounds,
   resolveTrayIconDescriptor
 };

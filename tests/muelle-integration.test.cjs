@@ -5,10 +5,12 @@ const path = require('node:path')
 
 const root = path.resolve(__dirname, '..')
 const {
+  MUELLE_DOCK_OVERLAY_CLEARANCE,
   getWorkAreaInsets,
   isRestrictedTrayHostEnvironment,
   resolveTaskbarLayout,
   computePanelBounds,
+  computeOverlayBounds,
   resolveTrayIconDescriptor
 } = require(path.join(root, 'src/muelle-utils'))
 
@@ -297,4 +299,45 @@ test('package.json unpacks every tray-icons asset included in build.files (preve
       `build.files entry "${pattern}" must also be in build.asarUnpack to avoid electron-builder ASAR corruption`
     )
   }
+})
+
+test('computeOverlayBounds lifts bottom OSD above Muelle floating dock while keeping native Win11 placement unchanged', () => {
+  const muelleBounds = { x: 0, y: 0, width: 3008, height: 1692 }
+  const muelleWorkArea = { x: 0, y: 28, width: 3008, height: 1664 }
+  const muelleOverlay = computeOverlayBounds({
+    bounds: muelleBounds,
+    workArea: muelleWorkArea,
+    panelWidth: 324,
+    panelHeight: 68,
+    taskbarEnv: { nativeTaskbarVisible: false, isRestrictedTrayHost: true },
+    taskbarPosition: 'TOP'
+  })
+  assert.equal(muelleOverlay.width, 324)
+  assert.equal(muelleOverlay.height, 68)
+  assert.equal(muelleOverlay.x, Math.round((3008 - 324) / 2))
+  assert.equal(muelleOverlay.y, 1692 - 68 - MUELLE_DOCK_OVERLAY_CLEARANCE)
+
+  // Native Windows 11 with visible bottom taskbar (48 DIPs reserved in workArea)
+  const win11Bounds = { x: 0, y: 0, width: 2560, height: 1440 }
+  const win11WorkArea = { x: 0, y: 0, width: 2560, height: 1392 }
+  const win11Overlay = computeOverlayBounds({
+    bounds: win11Bounds,
+    workArea: win11WorkArea,
+    panelWidth: 324,
+    panelHeight: 68,
+    taskbarEnv: { nativeTaskbarVisible: true, isRestrictedTrayHost: false },
+    taskbarPosition: 'BOTTOM'
+  })
+  assert.equal(win11Overlay.y, 1392 - 68)
+
+  // Explicit overrideTaskbarGap still wins on both shells
+  const customOverlay = computeOverlayBounds({
+    bounds: muelleBounds,
+    workArea: muelleWorkArea,
+    panelWidth: 324,
+    panelHeight: 68,
+    taskbarEnv: { nativeTaskbarVisible: false, isRestrictedTrayHost: true },
+    overrideTaskbarGap: 140
+  })
+  assert.equal(customOverlay.y, 1692 - 68 - 140)
 })

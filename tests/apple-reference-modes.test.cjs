@@ -449,6 +449,7 @@ test('Studio Display XDR (0x1116) is registered in APPLE_DISPLAY_PROFILES with d
 
 test('en.json is valid JSON and includes all Apple Reference Mode localization keys', () => {
     const en = JSON.parse(fs.readFileSync(path.join(root, 'src/localization/en.json'), 'utf8'))
+    assert.equal(en.SETTINGS_SIDEBAR_FEATURES, 'Display Features')
     for (const key of [
         'SETTINGS_REF_MODE_TITLE',
         'SETTINGS_REF_MODE_FLYOUT_DESC',

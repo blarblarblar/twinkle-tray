@@ -31,6 +31,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
   const [doBackgroundEvent, setDoBackgroundEvent] = useState(false)
   const [levelsChanged, setLevelsChanged] = useState(false)
   const [init, setInit] = useState(false)
+  const [openRefModeKey, setOpenRefModeKey] = useState(null)
   // Monitors whose level the user changed since the last send. Only these are
   // sent, so opening the panel never writes old values back to every monitor.
   const changedMonitors = useRef(new Set())
@@ -174,6 +175,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
   }
 
   const recievedSleep = (e) => {
+    if (e.detail) setOpenRefModeKey(null)
     setState(prev => ({ ...prev, sleeping: e.detail }))
   }
 
@@ -422,6 +424,8 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                 if (!showRefModePicker) return null
                 const presets = refModes.presets
                 const activeIdx = refModes.activeIndex ?? 0
+                const currentPreset = presets.find(p => p.index === activeIdx) || activePreset || presets[0]
+                const isMenuOpen = !isRefModeBusy && openRefModeKey === monitor.key
                 let statusText = null
                 if (monRefStatus?.status === "ramping-xdr") {
                   statusText = T.t("PANEL_REF_MODE_RAMPING_XDR")
@@ -435,30 +439,55 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                   statusText = T.t("PANEL_REF_MODE_LOCKED_HDR_HINT", Math.round(activePreset.defaultNits))
                 }
                 return (
-                  <div className="reference-mode-block" key={monitor.key + "_refmode"}>
+                  <div className="reference-mode-block" key={monitor.key + "_refmode"} data-open={isMenuOpen ? "true" : "false"}>
                     <div className="feature-row feature-reference-mode">
                       <div className="feature-icon" title={T.t("SETTINGS_REF_MODE_DETAIL_LABEL")}>
                         <span className="icon vfix">&#xE790;</span>
                       </div>
-                      <select
-                        className="reference-mode-select"
-                        value={activeIdx}
+                      <button
+                        type="button"
+                        className="reference-mode-trigger"
                         disabled={isRefModeBusy}
-                        onChange={(e) => {
-                          const idx = parseInt(e.target.value, 10)
-                          const chosen = presets.find(p => p.index === idx)
-                          if (chosen && chosen.index !== activeIdx) {
-                            window.setReferenceMode?.(monitor.id, chosen.index, chosen.uuid, chosen.name)
-                          }
-                        }}
+                        aria-expanded={isMenuOpen}
+                        onClick={() => setOpenRefModeKey(prev => (prev === monitor.key ? null : monitor.key))}
                       >
-                        {presets.map(preset => (
-                          <option key={preset.uuid || preset.index} value={preset.index}>
-                            {preset.name}{preset.brightnessLocked && Number.isFinite(preset.defaultNits) ? ` (${Math.round(preset.defaultNits)} nits)` : ""}
-                          </option>
-                        ))}
-                      </select>
+                        <span className="trigger-label">
+                          {currentPreset ? currentPreset.name : T.t("SETTINGS_REF_MODE_DETAIL_LABEL")}
+                        </span>
+                        <span className="icon chevron vfix">&#xE70D;</span>
+                      </button>
                     </div>
+                    {isMenuOpen ? (
+                      <div className="reference-mode-menu" role="listbox">
+                        {presets.map(preset => {
+                          const isCurrent = preset.index === activeIdx
+                          return (
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isCurrent}
+                              key={preset.uuid || preset.index}
+                              className="reference-mode-option"
+                              data-active={isCurrent ? "true" : "false"}
+                              onClick={() => {
+                                setOpenRefModeKey(null)
+                                if (!isCurrent) {
+                                  window.setReferenceMode?.(monitor.id, preset.index, preset.uuid, preset.name)
+                                }
+                              }}
+                            >
+                              <span className="icon check vfix">{isCurrent ? "\uE73E" : ""}</span>
+                              <span className="option-name">{preset.name}</span>
+                              {preset.brightnessLocked && Number.isFinite(preset.defaultNits) ? (
+                                <span className="option-meta">
+                                  <span className="icon vfix">&#xE72E;</span>{Math.round(preset.defaultNits)}n
+                                </span>
+                              ) : null}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    ) : null}
                     {statusText ? (
                       <div className="reference-mode-status" data-busy={isRefModeBusy ? "true" : "false"}>
                         {statusText}

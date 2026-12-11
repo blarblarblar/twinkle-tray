@@ -189,6 +189,7 @@ function dismissUpdate() {
 ipc.on('tray-clicked', () => {
     window.document.getElementById("root").dataset["sleep"] = false
     setPanelVisibility(true)
+    ipc.send('request-reference-mode-status')
 })
 
 ipc.on("panelBlur", (e) => {

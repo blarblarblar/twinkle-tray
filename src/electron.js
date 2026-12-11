@@ -98,6 +98,7 @@ const {
   isRestrictedTrayHostEnvironment,
   resolveTaskbarLayout,
   computePanelBounds,
+  computeOverlayBounds,
   resolveTrayIconDescriptor
 } = require("./muelle-utils")
 const {
@@ -2302,28 +2303,21 @@ async function hotkeyOverlayShow() {
       (activeReferenceModeStatus.status === "ramping-xdr" || activeReferenceModeStatus.status === "switching")
     )
     const panelHeight = isRefModeOverlay ? 68 : (14 + 36 + (28 * monitorCount))
-    const panelWidth = isRefModeOverlay ? 284 : 216
+    const panelWidth = isRefModeOverlay ? 324 : 216
     const primaryDisplay = screen.getPrimaryDisplay()
+    const taskbarEnv = getTaskbarEnvSafe()
 
-    // Only add gap if the taskbar is actually hidden (not taking up space).
-    // This handles per-monitor auto-hide mods (e.g., Windhawk) where the global
-    // auto-hide registry setting doesn't reflect the actual state on each monitor.
-    const taskbarActuallyHidden = primaryDisplay.bounds.height === primaryDisplay.workArea.height
-
-    let gap = 0
-    if(taskbarActuallyHidden && detectedTaskbarHide) {
-      gap = detectedTaskbarHeight
-    }
-    if (typeof settings.overrideTaskbarGap === "number") {
-      gap = settings.overrideTaskbarGap
-    }
-
-    const bounds = {
-      width: panelWidth,
-      height: panelHeight,
-      x: parseInt((primaryDisplay.workArea.width - panelWidth) / 2),
-      y: parseInt(primaryDisplay.workArea.height - panelHeight - gap)
-    }
+    const bounds = computeOverlayBounds({
+      bounds: primaryDisplay.bounds,
+      workArea: primaryDisplay.workArea,
+      panelWidth,
+      panelHeight,
+      taskbarEnv,
+      taskbarPosition: panelSize?.taskbar?.position || null,
+      detectedTaskbarHide,
+      detectedTaskbarHeight,
+      overrideTaskbarGap: settings.overrideTaskbarGap
+    })
     mainWindow.setBounds(bounds)
   } else {
     // Win10 style

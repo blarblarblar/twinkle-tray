@@ -396,3 +396,33 @@ body[data-theme="dark"] .xdr-high-nits-warning {
     border-color: rgba(255, 184, 48, 0.35);
     color: #ffd070;
 }
+
+.settings-option-elem.apple-ref-mode-option {
+    .settings-child-elem > .child-panel {
+        gap: 18px;
+
+        & > .option-icon {
+            padding-right: 0;
+            flex-shrink: 0;
+        }
+
+        & > .content-area {
+            min-width: 0;
+            padding-right: 4px;
+            overflow-wrap: break-word;
+
+            .child-option-description {
+                line-height: 1.45;
+            }
+        }
+
+        & > .input-area {
+            flex-shrink: 0;
+            margin-left: 4px;
+
+            .button {
+                white-space: nowrap;
+            }
+        }
+    }
+}
