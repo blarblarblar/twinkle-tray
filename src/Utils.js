@@ -78,6 +78,11 @@ module.exports = {
                 validArgs.List = true
             }
 
+            // Lightweight runtime diagnostics
+            if (arg === "--diag") {
+                validArgs.Diag = true
+            }
+
             // Get display by index
             if (arg.indexOf("--monitornum=") === 0) {
                 validArgs.MonitorNum = (arg.substring(13) * 1)
@@ -137,6 +142,17 @@ module.exports = {
 
         if (args.ShowPanel) {
             console.log(`Showing panel`)
+        } else if (args.Diag) {
+            const useUDP = (args.UseUDP ? true : false)
+            const response = await (useUDP ? udpSendCommand : pipeSendCommand)("diag", false, settings.udpPortActive, settings.udpKey)
+            try {
+                const report = JSON.parse(response || "{}")
+                console.log(JSON.stringify(report, null, 2))
+            } catch (e) {
+                console.log(response || "Error parsing diagnostics response")
+            }
+            failed = false
+            return true
         } else if (args.List) {
             //const displays = getKnownDisplays(knownDisplaysPath)
 
@@ -177,6 +193,9 @@ Supported args:
 
 \x1b[36m--List\x1b[0m
 List all displays.
+
+\x1b[36m--Diag\x1b[0m
+Print a JSON diagnostics summary (runtime, monitors, HDR/XDR, Apple WinUSB, Muelle/shell).
 
 \x1b[36m--MonitorNum\x1b[0m
 Select monitor by number. Starts at 1.

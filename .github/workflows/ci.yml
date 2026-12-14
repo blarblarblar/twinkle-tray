@@ -25,9 +25,12 @@ jobs:
         uses: jaywcjlove/github-action-package@main
           
       - name: Prepare dependencies
-        run: npm i
+        run: npm ci
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run unit tests
+        run: npm test
           
       - name: Build assets
         run: npm run parcel-build
@@ -38,12 +41,25 @@ jobs:
         run: npm exec electron-builder -- --x64 --config.extraMetadata.versionBuild="${{ steps.info.outputs.version }}+${{ github.sha }}" --config.win.artifactName="Twinkle.Tray.v${{ steps.info.outputs.version }}.exe" --publish="never"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path dist -Filter "*.exe" -File | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
           
       - uses: actions/upload-artifact@v7
         name: Upload Win32 installer
         with:
           name: twinkle-tray-exe-${{ steps.info.outputs.version }}-${{ github.sha }}
-          path: dist/*.exe
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
 
       - name: Get current date
         id: date

@@ -1547,8 +1547,6 @@ export default class SettingsWindow extends PureComponent {
                                         </div>
                                     )} />
 
-                                    <SettingsOption title={T.t("SETTINGS_GENERAL_ANALYTICS_TITLE")} description={T.h("SETTINGS_GENERAL_ANALYTICS_DESC", '<a href="javascript:window.openURL(\'privacy-policy\')">' + T.t("SETTINGS_GENERAL_ANALYTICS_LINK") + '</a>')} input={this.renderToggle("analytics")} />
-
                                 </div>
 
                                 <div className="pageSection">

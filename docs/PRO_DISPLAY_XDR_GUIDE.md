@@ -10,7 +10,8 @@ Understanding what the Pro Display XDR exposes on Windows explains almost every 
 
 | Capability | Pro Display XDR Support | Details |
 | :--- | :--- | :--- |
-| **Brightness control** | **USB HID** (`Studio Display`) + **HDR/XDR Boost** | Native USB HID backlight (`4–500 nits` in SDR), Windows HDR SDR white level (`80–480 nits`), and optional **XDR Brightness** (`480–1,000 nits` sustained in Windows HDR via `DwmpSDRToHDRBoost` with built-in hardware-safe downward slew protection). |
+| **Brightness control** | **USB HID** (`Studio Display`) + **HDR/XDR Boost** | Native USB HID backlight (`4–500 nits` in SDR), Windows HDR SDR white level (`80–480 nits`), and optional **XDR Brightness** (`750 nits` safe default, up to `1,000 nits` sustained in Windows HDR via `DwmpSDRToHDRBoost` with built-in hardware-safe bidirectional slew protection). |
+| **Reference Modes / Presets** | **USB HID** (Apple Display Presets) | Switch native Apple Reference Modes (e.g., *Apple Display (P3-1600 nits)*, *Photography (P3-D65)*, *HDTV Video*, *Design & Print*, *Internet & Web*) directly from Settings or the in-panel flyout picker, with optional auto-pause of Ambient Light Sensor in locked-luminance modes. |
 | **DDC/CI features** | **Not supported** | No VCP codes (Contrast, Volume, Inputs, or Hardware Power State `0xD6`). |
 | **Ambient Light Sensor** | **Dual USB HID (Front & Rear)** | Built-in front and rear lux/color-temp sensors read directly via the **Apple Display** light sensor integration. |
 | **Software Gamma Dimming** | **SDR only** | Supported for **Extend Minimum Brightness** in SDR mode; automatically disabled by Windows when **HDR** is active. |
@@ -29,7 +30,8 @@ Understanding what the Pro Display XDR exposes on Windows explains almost every 
 | **Monitor Settings** | Extend Minimum Brightness | **Off** *(supported in SDR; see below)* |
 | **Monitor Settings** | Gamma Ramp Replaces Primary Slider | **Off** |
 | **Monitor Settings** | SDR Replaces Primary Slider | **On** if you run Windows HDR full-time *(required so main slider, hotkeys, and Light Sensor drive HDR/XDR instead of the ignored USB slider)*; **Off** for SDR-only use |
-| **Monitor Settings** | XDR Brightness (Unlock > 480 nits) | **On** (`1000 nits` default) if running Windows HDR and wanting sustained brightness past Windows' 480-nit cap |
+| **Monitor Settings** | XDR Brightness (Unlock > 480 nits) | **On** (`750 nits` safe default, configurable up to `1,000 nits`) if running Windows HDR and wanting sustained brightness past Windows' 480-nit cap |
+| **Display Features** | Reference Mode Flyout Picker | **On** if you switch between Apple Reference Modes from the tray panel |
 | **DDC/CI Features** | Check Current Values | **Off** *(unless you have a second DDC/CI monitor)* |
 | **DDC/CI Features** | Power State Signal | **Power off (5)** *(default — ignored by Pro Display XDR)* |
 | **Hotkeys & Shortcuts** | Turn Off Displays action | **Software signal (default)** |
@@ -222,7 +224,7 @@ For anyone considering running a Pro Display XDR on Windows 11:
 | **Sustained XDR Desktop Boost (`> 480 nits`)** | Yes (native EDR / Lunar up to `1,000 nits`) | **Yes — `750 nits` safe default** (`+56%` over Windows' `480-nit` cap), configurable up to `1,000 nits` with warning + slew-rate protection |
 | **Native HDR10 Peak Highlights (`1,600 nits`)** | Yes | **Yes** — native HDR10 games/video reach `1,600 nits` on low-APL highlights automatically |
 | **Sub-80-nit Dimming in HDR Mode** | Yes | Windows DWM clamps `DwmpSDRToHDRBoost` floor at `1.0×` (`80 nits`); switch to SDR for `4-nit` night floor |
-| **Reference Mode Switching & Firmware Updates** | Yes (native Apple TCON protocol) | Requires a Mac (the display remembers its last macOS Reference Mode) |
+| **Reference Mode Switching** | Yes (native Apple TCON protocol) | **Yes** — native USB HID Reference Mode / Preset switching in Settings and the tray flyout picker (firmware updates still require a Mac) |
 
 ---
 
@@ -245,3 +247,6 @@ If WinUSB (`libwdi`) is already installed on `VID_05AC&PID_9243` and Windows Dev
 3. Restart Twinkle Tray (or click **Refresh Displays**). Hardware USB HID brightness (`Studio Display`) and dual ambient light sensors recover immediately.
 
 > Note: Twinkle Tray backs off automatically for 15 seconds after consecutive USB HID timeouts so a wedged USB endpoint will no longer freeze startup or delay Windows HDR/XDR brightness sliders.
+
+#### Quick CLI Self-Diagnostic (`--Diag`)
+Run `"%LocalAppData%\Programs\twinkle-tray\Twinkle Tray.exe" --Diag` from PowerShell or Command Prompt to print a privacy-safe JSON snapshot of the running app version, Electron/Node runtime, detected monitors (HDR/XDR/Reference Mode status), missing WinUSB devices, and Muelle/Windows 11 taskbar layout.

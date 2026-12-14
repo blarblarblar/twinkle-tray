@@ -7,6 +7,26 @@
 
 Twinkle Tray enables brightness control on external displays in Windows 10 & 11. Even though Windows is capable of adjusting the backlight on most monitors, it doesn't support external monitors natively. Windows also lacks any options to manage the brightness of multiple displays. This app inserts a new icon into your system tray, where you can click to have instant access to the brightness levels of all compatible displays. 
 
+## Apple Display & Pro Display XDR Edition (Fork)
+
+This fork extends upstream Twinkle Tray (`v1.18.0-beta2` base) with native Windows 11 support for **Apple Pro Display XDR** and **Apple Studio Display**, **Muelle UI** top-bar integration, reduced idle resource footprint, and tightened security/privacy defaults:
+
+- **Native Apple Pro Display XDR (`PID 0x9243`) USB HID Brightness:** Dynamic HID descriptor discovery, serialized per-device USB mutex, WinUSB missing-driver guidance, and 15-second automatic backoff on wedged USB endpoints.
+- **Apple Hardware Reference Modes / Presets:** Switch native display presets directly from **Display Features** or the in-panel flyout picker, with automatic Ambient Light Sensor pause in locked-luminance reference modes.
+- **Built-In Dual Ambient Light Sensors (Front & Rear):** Direct USB HID lux/color-temp readings (`Max`, `Front`, `Rear`, or `Average`), automatic sleep pause, and safe `≤ 480 nit` ceiling when XDR Boost is active.
+- **Windows 11 HDR XDR Brightness (`> 480 nits`):** Safe `750-nit` default ceiling (configurable up to `1,000 nits` with inline warning), continuous bidirectional slew-rate protection (`+150 / -100 nits/s`), reversal damping, and automatic USB HID pause while above `480 nits`.
+- **Dual-Shell Windows 11 & Muelle UI Polish:** Accurate top AppBar flyout & overlay anchoring, unpacked `@2x.png` high-DPI tray icons, and direct Windows `Personalize` registry theme watching with post-transition `IconSnapshot` settle sync.
+- **Security, Privacy & Footprint Hardening:** Upgraded to **Electron 45** (0 production CVEs), upstream GA4 telemetry removed, fork-scoped opt-in auto-updates with mandatory `SHA256SUMS.txt` verification, atomic `settings.json` writes, lazy-loaded hardware backends, and `--Diag` CLI self-diagnostics.
+
+See **[docs/PRO_DISPLAY_XDR_GUIDE.md](docs/PRO_DISPLAY_XDR_GUIDE.md)** for full hardware setup, Keychron knob mapping, and empirical 750-nit validation data, and **[CHANGELOG.md](CHANGELOG.md)** for release notes, upgrade steps, and rollback instructions.
+
+### Fork Install, Upgrade & Rollback
+- **Install / Upgrade:** Download `Twinkle.Tray.v*.exe` and `SHA256SUMS.txt` from this fork's [Releases](https://github.com/blarblarblar/twinkle-tray/releases) (or GitHub Actions build artifacts), verify the checksum with `Get-FileHash <installer>.exe -Algorithm SHA256`, and run the installer. Existing settings in `%AppData%\twinkle-tray\settings.json` are preserved.
+- **Pro Display XDR Prerequisite:** Bind `USB\VID_05AC&PID_9243` to the **WinUSB** driver (e.g., via Zadig) for hardware USB HID brightness, Reference Modes, and dual Ambient Light Sensors.
+- **Rollback:** Quit Twinkle Tray, back up `%AppData%\twinkle-tray\settings.json`, and run any prior fork or upstream installer EXE—settings are backward-compatible.
+
+---
+
 <img src="https://raw.githubusercontent.com/xanderfrangos/twinkle-tray/gh-pages/assets/img/tt-screenshot-w11.jpg" alt="Win 10 brightness slider" />
 
 ## Features
@@ -99,6 +119,7 @@ For example: `"%LocalAppData%\Programs\twinkle-tray\Twinkle Tray.exe" --MonitorN
 ### Supported args:
 
 - `--List` List all displays. *(available in v1.14.0+)*
+- `--Diag` Print a privacy-safe JSON diagnostics snapshot (runtime, monitors, HDR/XDR/Reference Modes, WinUSB status, and Muelle/Windows 11 shell layout). *(fork addition)*
 - `--MonitorNum` Select monitor by number. Starts at 1. *Example: `--MonitorNum=2`*
 - `--MonitorID` Select monitor by internal ID. Partial or whole matches accepted. *Example: `--MonitorID="UID2353"`*
 - `--All` Flag to select all monitors.

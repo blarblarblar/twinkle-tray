@@ -18,6 +18,15 @@ const isAppX = (app.name == "twinkle-tray-appx" ? true : false)
 const isPortable = (app.name == "twinkle-tray-portable" ? true : false)
 
 const Utils = require("./Utils")
+const {
+  resolveUpdateRepo,
+  getReleasesApiUrl,
+  selectReleaseAssets,
+  parseSha256Sums,
+  verifyFileSha256,
+  writeJsonAtomicSync,
+  buildDiagReport
+} = require("./release-utils")
 const { scaleVolume } = require("./volume-utils")
 const { scaleFeature } = require("./feature-utils")
 const logger = require("./Logger")
@@ -31,6 +40,25 @@ const ddcUnstablePath = path.join(app.getPath("userData"), "ddc-unstable.json")
 const singleInstanceLock = app.requestSingleInstanceLock(process.argv)
 if (!singleInstanceLock) {
   try { Utils.handleProcessedArgs(Utils.processArgs(process.argv, app), knownDisplaysPath, settingsPath).then(() => app.exit()) } catch (e) { app.exit() }
+  return false
+} else if (process.argv.some((a) => String(a).toLowerCase() === "--diag")) {
+  // Offline --diag self-test when no running instance is active
+  let savedSettings = {}
+  let savedDisplays = {}
+  try { savedSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8")) } catch (_) { }
+  try { savedDisplays = JSON.parse(fs.readFileSync(knownDisplaysPath, "utf8")) } catch (_) { }
+  const report = buildDiagReport({
+    appVersion,
+    appBuild,
+    updateRepo: resolveUpdateRepo(package, savedSettings),
+    checkForUpdates: savedSettings.checkForUpdates ?? false,
+    monitors: savedDisplays,
+    loggingEnabled: Boolean(savedSettings.logging),
+    settingsPath,
+    isRunningInstance: false
+  })
+  process.stdout.write(JSON.stringify(report, null, 2) + "\n")
+  app.exit(0)
   return false
 } else {
   // Tee console output into the session log file. In non-dev (without --console),
@@ -393,6 +421,7 @@ app.on('before-quit', (event) => {
   }
 
   isAppQuitting = true
+  flushPendingSettingsSync()
   try {
     if (typeof WindowUtils?.unwatchPersonalizeTheme === "function") {
       WindowUtils.unwatchPersonalizeTheme()
@@ -427,7 +456,8 @@ function updateAppleWinUsbStatus(missing = []) {
         const notification = new Notification({
           title,
           body,
-          icon: getTrayIconPath()
+          icon: getTrayIconPath(),
+          silent: true
         })
         notification.on("click", () => {
           createSettings()
@@ -978,33 +1008,10 @@ function willPauseMouseEvents(time = 10000) {
 
 
 
-// Analytics
+// Upstream GA4 telemetry is disabled in this fork.
 let analyticsInterval = false
-let analyticsFrequency = 1000 * 60 * 29 // 29 minutes
-let lastAnalyticsPing = 0
-
 function pingAnalytics() {
-  // Skip if too recent
-  if (Date.now() < lastAnalyticsPing + (1000 * 60 * 28)) return false;
-
-  const analytics = require('ga4-mp').createClient("Y1YTliQdTL-moveI0z1TLA", "G-BQ22ZK4BPY", settings.uuid)
-  console.log("\x1b[34mAnalytics:\x1b[0m sending with UUID " + settings.uuid)
-
-  let events = []
-  events.push({
-    name: "page_view",
-    params: {
-      page_location: app.name + "/" + "v" + appVersion + "/" + (appBuild ? appBuild : ""),
-      page_title: app.name + "/" + "v" + appVersion,
-      page_referrer: app.name,
-      os_version: require("os").release(),
-      app_type: app.name,
-      app_version: appVersion,
-      engagement_time_msec: 1
-    }
-  })
-  analytics.send(events)
-  lastAnalyticsPing = Date.now()
+  return false
 }
 
 let monitors = {}
@@ -1077,11 +1084,11 @@ const defaultSettings = {
   xdrBrightnessMaxNits: {},
   appleReferenceModeFlyout: {},
   pauseLightSensorInLockedReferenceMode: true,
-  checkForUpdates: !isDev,
+  checkForUpdates: false,
   dismissedUpdate: '',
   language: "system",
   names: {},
-  analytics: !isDev,
+  analytics: false,
   scrollShortcut: true,
   scrollShortcutAmount: 2,
   scrollFlyoutAmount: 2,
@@ -1390,18 +1397,31 @@ if (settings.forceLowPowerGPU) {
 }
 
 let writeSettingsTimeout = false
+function flushPendingSettingsSync() {
+  if (!writeSettingsTimeout) return false
+  clearTimeout(writeSettingsTimeout)
+  writeSettingsTimeout = false
+  try {
+    writeJsonAtomicSync(settingsPath, settings, '\t')
+    return true
+  } catch (e) {
+    debug.error("Couldn't flush settings.", settingsPath, e)
+    return false
+  }
+}
+
 function writeSettings(newSettings = {}, processAfter = true, sendUpdate = true) {
   settings = Object.assign(settings, newSettings)
 
   if (!writeSettingsTimeout) {
     writeSettingsTimeout = setTimeout(() => {
-      // Save new settings
+      writeSettingsTimeout = false
+      // Atomically save new settings so crash/quit mid-write cannot corrupt settings.json
       try {
-        fs.writeFile(settingsPath, JSON.stringify(settings, null, '\t'), (e) => { if (e) debug.error(e) })
+        writeJsonAtomicSync(settingsPath, settings, '\t')
       } catch (e) {
         debug.error("Couldn't save settings.", settingsPath, e)
       }
-      writeSettingsTimeout = false
     }, 333)
   }
 
@@ -1613,17 +1633,9 @@ function processSettings(newSettings = {}, sendUpdate = true) {
       lightSensor.changeSettings(newSettings.lightSensor);
     }
 
-    if (settings.analytics) {
-      pingAnalytics()
-      if (analyticsInterval) {
-        clearInterval(analyticsInterval)
-      }
-      analyticsInterval = setInterval(pingAnalytics, analyticsFrequency)
-    } else {
-      analytics = false
-      if (analyticsInterval) {
-        clearInterval(analyticsInterval)
-      }
+    if (analyticsInterval) {
+      clearInterval(analyticsInterval)
+      analyticsInterval = false
     }
 
     if (rebuildTray) {
@@ -5651,44 +5663,62 @@ checkForUpdates = async (force = false) => {
     if (lastCheck && lastCheck == new Date().getDate()) return false;
   }
   if (isPortable || isAppX) return false;
+
+  const updateRepo = resolveUpdateRepo(package, settings)
+  const releasesApiUrl = getReleasesApiUrl(updateRepo)
+  if (!releasesApiUrl) {
+    console.log("Update checks disabled (no updateRepo configured).")
+    return false
+  }
+
   lastCheck = new Date().getDate()
   try {
     if (isAppX === false) {
-      console.log("Checking for updates...")
-      fetch("https://api.github.com/repos/xanderfrangos/twinkle-tray/releases").then((response) => {
-        response.json().then((releases) => {
-          let foundVersion = false
-          for (let release of releases) {
-            if (!(settings.branch === "master" && release.prerelease === true)) {
+      console.log(`Checking for updates from ${updateRepo}...`)
+      const response = await fetch(releasesApiUrl, {
+        headers: { "Accept": "application/vnd.github+json", "User-Agent": `TwinkleTray/${appVersion}` }
+      })
+      if (!response.ok) {
+        console.log(`Update check failed with HTTP ${response.status}`)
+        return false
+      }
+      const releases = await response.json()
+      if (!Array.isArray(releases)) return false
 
-              // Skip versions older than current
-              const versionParsed =  Utils.getVersionValue(release.tag_name)
-              const appVersionValue = Utils.getVersionValue(`v${app.getVersion()}`)
-              if(versionParsed < appVersionValue) continue;
+      let foundVersion = false
+      for (let release of releases) {
+        if (release?.draft) continue
+        if (!(settings.branch === "master" && release.prerelease === true)) {
+          // Skip versions older than current
+          const versionParsed = Utils.getVersionValue(release.tag_name)
+          const appVersionValue = Utils.getVersionValue(`v${app.getVersion()}`)
+          if (versionParsed < appVersionValue) continue;
 
-              foundVersion = true
-              latestVersion = {
-                releaseURL: (release.html_url),
-                version: release.tag_name,
-                downloadURL: release.assets[0]["browser_download_url"],
-                filesize: release.assets[0]["size"],
-                changelog: release.body,
-                show: false,
-                error: false
-              }
-              console.log("Found version: " + latestVersion.version)
-              break
-            }
+          const { installer, checksumAsset } = selectReleaseAssets(release, process.arch)
+          if (!installer) continue
+
+          foundVersion = true
+          latestVersion = {
+            releaseURL: release.html_url,
+            version: release.tag_name,
+            assetName: installer.name,
+            downloadURL: installer.browser_download_url,
+            filesize: installer.size,
+            checksumURL: checksumAsset ? checksumAsset.browser_download_url : null,
+            changelog: release.body,
+            show: false,
+            error: false
           }
+          console.log("Found version: " + latestVersion.version)
+          break
+        }
+      }
 
-          if (foundVersion && "v" + appVersion != latestVersion.version && (settings.dismissedUpdate != latestVersion.version || force)) {
-            if (!force) latestVersion.show = true
-            console.log("Sending new version to windows.")
-            sendToAllWindows('latest-version', latestVersion)
-          }
-
-        })
-      });
+      if (foundVersion && "v" + appVersion != latestVersion.version && (settings.dismissedUpdate != latestVersion.version || force)) {
+        if (!force) latestVersion.show = true
+        console.log("Sending new version to windows.")
+        sendToAllWindows('latest-version', latestVersion)
+      }
     }
   } catch (e) {
     console.log(e)
@@ -5698,11 +5728,28 @@ checkForUpdates = async (force = false) => {
 
 getLatestUpdate = async (version) => {
   try {
-    console.log("Downloading update from: " + version.downloadURL)
-    const fs = require('fs');
+    if (!version?.downloadURL || !version?.checksumURL) {
+      throw new Error("Release does not include a SHA256SUMS.txt checksum asset; refusing unverified automatic install.")
+    }
 
+    console.log("Downloading update checksum from: " + version.checksumURL)
     latestVersion.downloading = true
+    latestVersion.error = false
     sendToAllWindows('latest-version', latestVersion)
+
+    const checksumResp = await fetch(version.checksumURL, {
+      headers: { "User-Agent": `TwinkleTray/${appVersion}` }
+    })
+    if (!checksumResp.ok) {
+      throw new Error(`Checksum download failed with HTTP ${checksumResp.status}`)
+    }
+    const checksumText = await checksumResp.text()
+    const expectedSha256 = parseSha256Sums(checksumText, version.assetName || path.basename(version.downloadURL))
+    if (!expectedSha256) {
+      throw new Error(`No SHA-256 entry found for ${version.assetName || "installer"} in checksum asset.`)
+    }
+
+    console.log("Downloading update from: " + version.downloadURL)
 
     // Remove old update
     if (fs.existsSync(updatePath)) {
@@ -5744,20 +5791,27 @@ getLatestUpdate = async (version) => {
       throw new Error(`Update download was incomplete. Expected ${version.filesize} bytes, got ${size}`)
     }
 
-    console.log("Saved! Running...")
+    const verification = await verifyFileSha256(updatePath, expectedSha256)
+    if (!verification.ok) {
+      try { fs.unlinkSync(updatePath) } catch (_) { }
+      throw new Error(`Update SHA-256 verification failed! Expected ${verification.expected}, got ${verification.actual}`)
+    }
+
+    console.log(`Saved & verified SHA-256 (${verification.actual})! Running...`)
     setTimeout(() => {
-      runUpdate(version.filesize)
+      runUpdate(version.filesize, expectedSha256)
     }, 1250)
 
   } catch (e) {
     console.log("Couldn't download update!", e)
     latestVersion.show = true
     latestVersion.downloading = false
+    latestVersion.error = true
     sendToAllWindows('latest-version', latestVersion)
   }
 }
 
-function runUpdate(expectedSize = false) {
+async function runUpdate(expectedSize = false, expectedSha256 = null) {
   try {
 
     if (!fs.existsSync(updatePath)) {
@@ -5772,35 +5826,37 @@ function runUpdate(expectedSize = false) {
       } catch (e) {
         throw ("Couldn't delete update file. " + e)
       }
-      console.log("Atempted to delete update file")
+      console.log("Attempted to delete update file")
       throw (`Update is wrong file size! Expected: ${expectedSize}. Got: ${fileSize}`)
     }
 
-    /*
-    // For testing
-    latestVersion.show = true
-    latestVersion.error = true
-    sendToAllWindows('latest-version', latestVersion)
-    return false;
-    */
+    if (!expectedSha256) {
+      throw ("Refusing to run update without verified SHA-256 checksum!")
+    }
+    const verification = await verifyFileSha256(updatePath, expectedSha256)
+    if (!verification.ok) {
+      try { fs.unlinkSync(updatePath) } catch (_) { }
+      throw (`Update SHA-256 mismatch before launch! Expected: ${verification.expected}. Got: ${verification.actual}`)
+    }
+
+    flushPendingSettingsSync()
 
     const { spawn } = require('child_process');
-    let process = spawn(updatePath, {
+    let child = spawn(updatePath, {
       detached: true,
       stdio: 'ignore'
     });
 
-    // IDK, try again?
-    process.once("error", () => {
+    child.once("error", () => {
       setTimeout(() => {
-        process = spawn(updatePath, {
+        child = spawn(updatePath, {
           detached: true,
           stdio: 'ignore'
         });
       }, 1000)
     })
 
-    process.unref()
+    child.unref()
     app.quit()
   } catch (e) {
     console.log(e)
@@ -6910,6 +6966,29 @@ const handleClientMessage = async (message, remote) => {
       // data.type === "list"
       // List all current monitors
       return JSON.stringify(monitors)
+    } else if (data.type === "diag") {
+      // data.type === "diag"
+      // Lightweight runtime diagnostics summary
+      const diagPrimary = screen.getPrimaryDisplay()
+      const diagTaskbarEnv = getSafeTaskbarEnvironment()
+      return JSON.stringify(buildDiagReport({
+        appVersion,
+        appBuild,
+        updateRepo: resolveUpdateRepo(package, settings),
+        checkForUpdates: settings.checkForUpdates,
+        monitors,
+        appleDisplayWinUsbMissing,
+        taskbarLayout: panelSize.taskbar,
+        restrictedTrayHost: isRestrictedTrayHostEnvironment({
+          taskbarEnv: diagTaskbarEnv,
+          bounds: diagPrimary?.bounds,
+          workArea: diagPrimary?.workArea
+        }),
+        loggingEnabled: logger.isLoggingEnabled(),
+        sessionLogPath: logger.getSessionLogPath(),
+        settingsPath,
+        isRunningInstance: true
+      }))
     } else if (data.type === "get") {
       // data.type === "get"
       // Get property of specific monitor

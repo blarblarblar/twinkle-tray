@@ -1,6 +1,7 @@
 {
   "name": "twinkle-tray",
   "version": "1.18.0-beta2",
+  "updateRepo": "blarblarblar/twinkle-tray",
   "description": "Manage the brightness of monitors from your system tray",
   "main": "src/electron.js",
   "scripts": {
@@ -19,6 +20,7 @@
     "appx-arm64": "npm run parcel-build && electron-builder --arm64 -w appx -c.extraMetadata.name=twinkle-tray-appx -c.win.artifactName=\"${productName} v${version}-store-arm64.${ext}\"",
     "build": "npm ci & npm run parcel-build && npm run electron-build",
     "build-all": "npm run build && npm run appx && npm run appx-arm64",
+    "test": "node --test tests/*.test.cjs",
     "test-wmibridge": "node src/modules/wmi-bridge/example.js"
   },
   "keywords": [
@@ -35,7 +37,6 @@
     "@paymoapp/active-window": "file:src/modules/node-active-window",
     "acrylic": "file:src/modules/acrylic",
     "color": "^4.2.3",
-    "ga4-mp": "^1.0.3",
     "global-mouse-events": "^1.2.0",
     "markdown-to-jsx": "^7.5.0",
     "stackblur-canvas": "^2.7.0",
@@ -81,6 +82,7 @@
       "src/apple-display-utils.js",
       "src/xdr-utils.js",
       "src/muelle-utils.js",
+      "src/release-utils.js",
       "src/assets/tray-icons/dark/*.ico",
       "src/assets/tray-icons/dark/*@2x.png",
       "src/assets/tray-icons/light/*.ico",
@@ -214,20 +216,21 @@
     "@babel/runtime": "^7.23.6",
     "bindings": "1.5.0",
     "cross-env": "^7.0.3",
-    "electron": "^43.4.0",
-    "electron-builder": "26.3.2",
-    "node-addon-api": "^8.2.2",
-    "node-gyp": "^12.1.0",
+    "electron": "^45.7.0",
+    "electron-builder": "26.18.0",
+    "node-addon-api": "^8.9.2",
+    "node-gyp": "^13.2.0",
     "parcel-bundler": "^1.12.5",
     "react": "18.3.1",
     "react-beautiful-dnd": "^13.1.1",
     "react-dom": "18.3.1",
-    "sass": "^1.54.0"
+    "sass": "^1.109.0"
   },
   "overrides": {
     "node-gyp": "$node-gyp",
     "bindings@<1.5.0": "1.5.0",
-    "node-addon-api@<8.2.2": "8.2.2",
+    "node-addon-api@<8.9.2": "8.9.2",
+    "ws@>=6.0.0 <6.2.8": "6.2.8",
     "node-active-window": {
       "node-gyp": "$node-gyp",
       "bindings": "$bindings",
