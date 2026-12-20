@@ -2274,7 +2274,10 @@ async function doHotkey(hotkey, options = {}) {
 function hotkeyOverlayStart(timeout = 3000, force = true) {
   if (currentOverlayType() === "disabled") return false;
   if (canReposition) {
-    hotkeyOverlayShow()
+    Promise.resolve(hotkeyOverlayShow()).catch((error) => {
+      console.error("Error showing hotkey overlay:", error)
+      canReposition = true
+    })
   }
   // Resume mouse events if disabled
   pauseMouseEvents(false)
@@ -2285,7 +2288,7 @@ function hotkeyOverlayStart(timeout = 3000, force = true) {
 
 async function hotkeyOverlayShow() {
   if (currentOverlayType() === "disabled") return false;
-  if (!mainWindow) return false;
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
   if (startHideTimeout) clearTimeout(startHideTimeout);
   startHideTimeout = null;
 
@@ -2308,6 +2311,7 @@ async function hotkeyOverlayShow() {
     tryVibrancy(mainWindow, { theme: "#26262601", effect: "blur" })
   }
   await toggleTray(true, true)
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
 
   if (settings?.isWin11) {
     const isRefModeOverlay = Boolean(
@@ -2317,7 +2321,7 @@ async function hotkeyOverlayShow() {
     const panelHeight = isRefModeOverlay ? 68 : (14 + 36 + (28 * monitorCount))
     const panelWidth = isRefModeOverlay ? 324 : 216
     const primaryDisplay = screen.getPrimaryDisplay()
-    const taskbarEnv = getTaskbarEnvSafe()
+    const taskbarEnv = getSafeTaskbarEnvironment()
 
     const bounds = computeOverlayBounds({
       bounds: primaryDisplay.bounds,
@@ -2344,9 +2348,12 @@ async function hotkeyOverlayShow() {
 
   // Dumb stuff to prevent UI flicker
   setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || panelState !== "overlay") return;
     sendToAllWindows("display-mode", "overlay")
     setTimeout(() => {
-      mainWindow.setOpacity(1)
+      if (mainWindow && !mainWindow.isDestroyed() && panelState === "overlay") {
+        mainWindow.setOpacity(1)
+      }
     }, 33)
   }, 66)
 }

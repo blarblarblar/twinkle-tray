@@ -22,6 +22,7 @@ Running an **Apple Pro Display XDR** (or **Apple Studio Display**) on Windows 11
 
 #### Dual-Shell Windows 11 & Muelle UI Polish
 - **Muelle Top-Bar & Dock Integration:** Accurate flyout and overlay anchoring against top AppBar insets and bottom dock clearance, plus cursor-edge fallback when auto-hidden.
+- **Hotkey Overlay Reliability:** Fixed a `ReferenceError` in `hotkeyOverlayShow()` (`getTaskbarEnvSafe` → `getSafeTaskbarEnvironment`) that left the Windows 11 brightness hotkey overlay stuck at `0×0` / `opacity: 0`, and added async rejection and window-state guards around overlay reveal.
 - **High-DPI & Live Theme Sync:** Unpacked `@2x.png` tray icons outside ASAR (eliminating ASAR offset shift), direct `HKCU\...\Themes\Personalize` native registry watcher, and post-transition `IconSnapshot` settle sync.
 - **Stock Windows 11 Parity:** Clean fallback across bottom/left/right/auto-hide Windows 11 taskbars.
 

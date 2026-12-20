@@ -341,3 +341,17 @@ test('computeOverlayBounds lifts bottom OSD above Muelle floating dock while kee
   })
   assert.equal(customOverlay.y, 1692 - 68 - 140)
 })
+
+test('hotkeyOverlayShow uses defined getSafeTaskbarEnvironment helper and hotkeyOverlayStart guards rejections', () => {
+  const electronSource = fs.readFileSync(path.join(root, 'src/electron.js'), 'utf8')
+  assert.match(electronSource, /function\s+getSafeTaskbarEnvironment\s*\(\)/)
+  assert.doesNotMatch(electronSource, /\bgetTaskbarEnvSafe\b/)
+
+  const overlayShowMatch = electronSource.match(/async function hotkeyOverlayShow\(\)\s*\{[\s\S]*?\n\}/)
+  assert.ok(overlayShowMatch, 'hotkeyOverlayShow() definition should exist in src/electron.js')
+  assert.match(overlayShowMatch[0], /\bgetSafeTaskbarEnvironment\(\)/)
+
+  const overlayStartMatch = electronSource.match(/function hotkeyOverlayStart\([^)]*\)\s*\{[\s\S]*?\n\}/)
+  assert.ok(overlayStartMatch, 'hotkeyOverlayStart() definition should exist in src/electron.js')
+  assert.match(overlayStartMatch[0], /\.catch\s*\(/)
+})
