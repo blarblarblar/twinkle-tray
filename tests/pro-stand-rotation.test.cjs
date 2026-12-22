@@ -251,23 +251,23 @@ test('classifyOrientationAngle enforces angular hysteresis deadband, wrap-around
     // Mid-rotation deadband (45°, 60°) stays latched in current orientation
     assert.equal(classifyOrientationAngle(45, DMDO_DEFAULT), DMDO_DEFAULT)
     assert.equal(classifyOrientationAngle(60, DMDO_DEFAULT), DMDO_DEFAULT)
-    assert.equal(classifyOrientationAngle(45, DMDO_90), DMDO_90)
-    assert.equal(classifyOrientationAngle(60, DMDO_90), DMDO_90)
+    assert.equal(classifyOrientationAngle(45, DMDO_270), DMDO_270)
+    assert.equal(classifyOrientationAngle(60, DMDO_270), DMDO_270)
 
-    // Entering Portrait (90° ± 20° -> DMDO_90; 270° ± 20° -> DMDO_270)
-    assert.equal(classifyOrientationAngle(70, DMDO_DEFAULT), DMDO_90)
-    assert.equal(classifyOrientationAngle(90, DMDO_DEFAULT), DMDO_90)
-    assert.equal(classifyOrientationAngle(110, DMDO_DEFAULT), DMDO_90)
-    assert.equal(classifyOrientationAngle(270, DMDO_DEFAULT), DMDO_270)
+    // Entering Portrait (90° ± 20° -> DMDO_270 upright for CCW Pro Stand; 270° ± 20° -> DMDO_90)
+    assert.equal(classifyOrientationAngle(70, DMDO_DEFAULT), DMDO_270)
+    assert.equal(classifyOrientationAngle(90, DMDO_DEFAULT), DMDO_270)
+    assert.equal(classifyOrientationAngle(110, DMDO_DEFAULT), DMDO_270)
+    assert.equal(classifyOrientationAngle(270, DMDO_DEFAULT), DMDO_90)
 
     // 180° upside-down ignored unless explicitly enabled
     assert.equal(classifyOrientationAngle(180, DMDO_DEFAULT), DMDO_DEFAULT)
     assert.equal(classifyOrientationAngle(180, DMDO_DEFAULT, { allowUpsideDown: true }), DMDO_180)
 
-    // Invert portrait swaps DMDO_90 <-> DMDO_270 cleanly
-    assert.equal(classifyOrientationAngle(90, DMDO_DEFAULT, { invertPortrait: true }), DMDO_270)
-    assert.equal(classifyOrientationAngle(270, DMDO_DEFAULT, { invertPortrait: true }), DMDO_90)
-    assert.equal(classifyOrientationAngle(90, DMDO_270, { invertPortrait: true }), DMDO_270)
+    // Invert portrait swaps DMDO_270 <-> DMDO_90 cleanly (for CW VESA mounts)
+    assert.equal(classifyOrientationAngle(90, DMDO_DEFAULT, { invertPortrait: true }), DMDO_90)
+    assert.equal(classifyOrientationAngle(270, DMDO_DEFAULT, { invertPortrait: true }), DMDO_270)
+    assert.equal(classifyOrientationAngle(90, DMDO_90, { invertPortrait: true }), DMDO_90)
 })
 
 test('Pro Stand rotation state machine requires sustained hold, rejects desk bumps, and enforces cooldown', () => {
@@ -301,26 +301,26 @@ test('Pro Stand rotation state machine requires sustained hold, rejects desk bum
     step = ctrl.update({ tiltX: 0, tiltY: 90, tiltZ: 0 }, DMDO_DEFAULT, 6500)
     assert.equal(step.action, 'rotate')
     assert.equal(step.fromOrientation, DMDO_DEFAULT)
-    assert.equal(step.targetOrientation, DMDO_90)
+    assert.equal(step.targetOrientation, DMDO_270)
     assert.equal(ctrl.hasPendingCandidate(), false)
 
-    ctrl.markRotationApplied(DMDO_90, 6600)
+    ctrl.markRotationApplied(DMDO_270, 6600)
 
     // Immediate flip back during 3000ms cooldown must be suppressed
-    step = ctrl.update({ tiltX: 0, tiltY: 0, tiltZ: 0 }, DMDO_90, 8000)
+    step = ctrl.update({ tiltX: 0, tiltY: 0, tiltZ: 0 }, DMDO_270, 8000)
     assert.equal(step.action, 'cooldown')
 
     // After cooldown expires, returning to Landscape requires full 1500ms hold again
-    step = ctrl.update({ tiltX: 0, tiltY: 0, tiltZ: 0 }, DMDO_90, 10000)
+    step = ctrl.update({ tiltX: 0, tiltY: 0, tiltZ: 0 }, DMDO_270, 10000)
     assert.equal(step.action, 'pending')
-    step = ctrl.update({ tiltX: 0, tiltY: 0, tiltZ: 0 }, DMDO_90, 11500)
+    step = ctrl.update({ tiltX: 0, tiltY: 0, tiltZ: 0 }, DMDO_270, 11500)
     assert.equal(step.action, 'rotate')
-    assert.equal(step.fromOrientation, DMDO_90)
+    assert.equal(step.fromOrientation, DMDO_270)
     assert.equal(step.targetOrientation, DMDO_DEFAULT)
 
     // Failed rotation enters cooldown to prevent hot retry loops
     ctrl.markRotationFailed(11600)
-    step = ctrl.update({ tiltX: 0, tiltY: 0, tiltZ: 0 }, DMDO_90, 12500)
+    step = ctrl.update({ tiltX: 0, tiltY: 0, tiltZ: 0 }, DMDO_270, 12500)
     assert.equal(step.action, 'cooldown')
 })
 

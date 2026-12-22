@@ -5,16 +5,17 @@
 // Used by Monitors.js (worker), electron.js (main), and React components (UI).
 
 const DMDO_DEFAULT = 0; // Landscape (0° natural)
-const DMDO_90 = 1;      // Portrait (90° counter-clockwise — Apple Pro Stand portrait detent)
+const DMDO_90 = 1;      // Portrait (clockwise mount / inverted portrait)
 const DMDO_180 = 2;     // Landscape (flipped, 180°)
-const DMDO_270 = 3;     // Portrait (flipped, 270° CCW / 90° CW)
+const DMDO_270 = 3;     // Portrait (flipped in Win32 — upright for 90° CCW Apple Pro Stand & standard VESA mounts)
 
 const VALID_ORIENTATIONS = new Set([DMDO_DEFAULT, DMDO_90, DMDO_180, DMDO_270]);
 
-// Empirically verified on Apple Pro Display XDR (PID 0x9243, HID iface 3, Usage 0x008A):
-//   - Landscape upright:  hex 0100000000 -> tiltX=0°, tiltY=0°,  tiltZ=0°
-//   - Pro Stand Portrait: hex 0100b40000 -> tiltX=0°, tiltY=90°, tiltZ=0°
-// Firmware quantizes tiltY into 90° steps, and we still enforce angular deadband
+// Empirically verified on Apple Pro Display XDR (PID 0x9243, HID iface 3, Usage 0x008A, Windows 11):
+//   - Landscape upright:            hex 0100000000 -> tiltX=0°, tiltY=0°,  tiltZ=0° -> DMDO_DEFAULT (0)
+//   - Portrait (90° CCW Pro Stand): hex 0100b40000 -> tiltX=0°, tiltY=90°, tiltZ=0° -> DMDO_270 (3) upright
+//   - Portrait (90° CW VESA arm):   hex 0100b40000 -> tiltY=90° (firmware reports unsigned 0°/90°) -> DMDO_90 (1) via invertPortrait
+// Firmware quantizes tiltY into discrete 0°/90° steps, and we still enforce angular deadband
 // hysteresis + sustained hold debounce so desk bumps or mid-rotation jitter never
 // cause accidental flips.
 const DEFAULT_ORIENTATION_AXIS = "tiltY";
@@ -59,9 +60,9 @@ function extractRollAngle(reading, axis = DEFAULT_ORIENTATION_AXIS) {
 function orientationToCenterAngle(orientation, invertPortrait = false) {
     switch (orientation) {
         case DMDO_DEFAULT: return 0;
-        case DMDO_90: return invertPortrait ? 270 : 90;
+        case DMDO_270: return invertPortrait ? 270 : 90;
         case DMDO_180: return 180;
-        case DMDO_270: return invertPortrait ? 90 : 270;
+        case DMDO_90: return invertPortrait ? 90 : 270;
         default: return null;
     }
 }
@@ -143,8 +144,8 @@ function classifyOrientationAngle(angle, currentOrientation = DMDO_DEFAULT, opti
 
     const candidates = [
         { orientation: DMDO_DEFAULT, center: 0 },
-        { orientation: invertPortrait ? DMDO_270 : DMDO_90, center: 90 },
-        { orientation: invertPortrait ? DMDO_90 : DMDO_270, center: 270 }
+        { orientation: invertPortrait ? DMDO_90 : DMDO_270, center: 90 },
+        { orientation: invertPortrait ? DMDO_270 : DMDO_90, center: 270 }
     ];
     if (allowUpsideDown) {
         candidates.push({ orientation: DMDO_180, center: 180 });
