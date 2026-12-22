@@ -80,6 +80,7 @@
       "src/volume-utils.js",
       "src/feature-utils.js",
       "src/apple-display-utils.js",
+      "src/pro-stand-rotation.js",
       "src/xdr-utils.js",
       "src/muelle-utils.js",
       "src/release-utils.js",

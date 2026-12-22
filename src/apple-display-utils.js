@@ -17,6 +17,10 @@ const HID_REPORT_TYPE_FEATURE = 0x0300
 
 const HID_USAGE_PAGE_SENSORS = 0x0020
 const HID_USAGE_SENSOR_AMBIENT_LIGHT = 0x0041
+const HID_USAGE_SENSOR_ORIENTATION = 0x008a
+const HID_USAGE_SENSOR_DATA_TILT_X = 0x047f
+const HID_USAGE_SENSOR_DATA_TILT_Y = 0x0480
+const HID_USAGE_SENSOR_DATA_TILT_Z = 0x0481
 const HID_USAGE_SENSOR_DATA_ILLUMINANCE = 0x04d1
 const HID_USAGE_SENSOR_DATA_COLOR_TEMP = 0x04d2
 const HID_USAGE_SENSOR_DATA_CHROMA_X = 0x04d4
@@ -96,6 +100,8 @@ const deviceMutexesByKey = new Map()
 const deviceMutexesByObject = new WeakMap()
 const alsInterfaceCacheByKey = new Map()
 const alsInterfaceCacheByObject = new WeakMap()
+const orientationInterfaceCacheByKey = new Map()
+const orientationInterfaceCacheByObject = new WeakMap()
 const refModeInterfaceCacheByKey = new Map()
 const refModeInterfaceCacheByObject = new WeakMap()
 const refModeCatalogBySerial = new Map()
@@ -124,6 +130,11 @@ function pruneStaleDeviceCaches(activeDevices = []) {
     for (const key of alsInterfaceCacheByKey.keys()) {
         if (!activeKeys.has(key)) {
             alsInterfaceCacheByKey.delete(key)
+        }
+    }
+    for (const key of orientationInterfaceCacheByKey.keys()) {
+        if (!activeKeys.has(key)) {
+            orientationInterfaceCacheByKey.delete(key)
         }
     }
     for (const key of refModeInterfaceCacheByKey.keys()) {
@@ -219,6 +230,26 @@ function clearCachedAlsSpecs(dev) {
     const key = getDeviceCacheKey(dev)
     if (key) alsInterfaceCacheByKey.delete(key)
     else alsInterfaceCacheByObject.delete(dev)
+}
+
+function getCachedOrientationSpec(dev) {
+    const key = getDeviceCacheKey(dev)
+    if (key) {
+        return orientationInterfaceCacheByKey.has(key) ? orientationInterfaceCacheByKey.get(key) : undefined
+    }
+    return orientationInterfaceCacheByObject.has(dev) ? orientationInterfaceCacheByObject.get(dev) : undefined
+}
+
+function setCachedOrientationSpec(dev, spec) {
+    const key = getDeviceCacheKey(dev)
+    if (key) orientationInterfaceCacheByKey.set(key, spec)
+    else orientationInterfaceCacheByObject.set(dev, spec)
+}
+
+function clearCachedOrientationSpec(dev) {
+    const key = getDeviceCacheKey(dev)
+    if (key) orientationInterfaceCacheByKey.delete(key)
+    else orientationInterfaceCacheByObject.delete(dev)
 }
 
 function getCachedRefModeSpec(dev) {
@@ -593,6 +624,9 @@ function createFallbackAppleDisplay(dev, profile, existingSerials = [], options 
         async setReferenceMode(targetIndex, writeOptions = {}) {
             return setDeviceReferenceMode(dev, targetIndex, { ...options, ...writeOptions })
         },
+        async getOrientation(readOptions = {}) {
+            return readDeviceOrientation(dev, { ...options, ...readOptions })
+        },
         async getSerialNumber() {
             const rawSerial = await withBrightnessInterface(display => {
                 return getStringDescriptorAsync(display, display.deviceDescriptor.iSerialNumber)
@@ -646,6 +680,27 @@ function isSupportedAlsAppleDisplay(deviceDescriptor) {
         deviceDescriptor.idVendor === APPLE_VENDOR_ID &&
         Object.prototype.hasOwnProperty.call(APPLE_ALS_MODEL_NAMES, deviceDescriptor.idProduct)
     )
+}
+
+function isSupportedOrientationAppleDisplay(deviceDescriptor) {
+    return Boolean(
+        deviceDescriptor &&
+        deviceDescriptor.idVendor === APPLE_VENDOR_ID &&
+        deviceDescriptor.idProduct === PRO_DISPLAY_XDR_PRODUCT_ID
+    )
+}
+
+function decodeHidSignedItemValue(raw, dataSize) {
+    if (dataSize === 1) return raw >= 0x80 ? raw - 0x100 : raw
+    if (dataSize === 2) return raw >= 0x8000 ? raw - 0x10000 : raw
+    if (dataSize === 4) return raw | 0
+    return 0
+}
+
+function signExtendBits(unsignedVal, bitSize) {
+    if (bitSize <= 0 || bitSize >= 32) return unsignedVal | 0
+    const signBit = 1 << (bitSize - 1)
+    return (unsignedVal & signBit) ? (unsignedVal - (1 << bitSize)) : unsignedVal
 }
 
 function decodeHidUnitExponent(rawNibble) {
@@ -1139,6 +1194,382 @@ async function readAppleAmbientLightSensors(options = {}) {
         return allReadings
     } catch (e) {
         log("Apple ALS enumeration failed", e)
+        return []
+    }
+}
+
+function parseOrientationHidDescriptor(descriptor) {
+    if (!Buffer.isBuffer(descriptor) || descriptor.length === 0) return null
+
+    let offset = 0
+    let usagePage = 0
+    let reportSize = 0
+    let reportCount = 0
+    let reportId = 0
+    let logicalMin = 0
+    let logicalMax = 0
+    let physicalMin = 0
+    let physicalMax = 0
+    let unit = 0
+    let unitExponent = 0
+    const globalStack = []
+
+    let localUsages = []
+    let usageMin = null
+    let usageMax = null
+    let usageMinPage = null
+    let usageMaxPage = null
+
+    const collectionStack = []
+    const inputBitOffsets = new Map()
+    const reportSpecs = new Map()
+
+    const clearLocals = () => {
+        localUsages = []
+        usageMin = null
+        usageMax = null
+        usageMinPage = null
+        usageMaxPage = null
+    }
+
+    const isInsideOrientationCollection = () =>
+        collectionStack.some(c => c.page === HID_USAGE_PAGE_SENSORS && c.usage === HID_USAGE_SENSOR_ORIENTATION)
+
+    const getOrCreateReportSpec = (id) => {
+        let spec = reportSpecs.get(id)
+        if (!spec) {
+            spec = {
+                reportId: id,
+                reportByteLength: 0,
+                tiltX: null,
+                tiltY: null,
+                tiltZ: null
+            }
+            reportSpecs.set(id, spec)
+        }
+        return spec
+    }
+
+    const resolveFieldUsage = (index) => {
+        if (localUsages.length > 0) {
+            return localUsages[Math.min(index, localUsages.length - 1)]
+        }
+        if (usageMin !== null && usageMax !== null) {
+            const page = usageMinPage ?? usageMaxPage ?? usagePage
+            const usage = Math.min(usageMin + index, usageMax)
+            return { page, usage }
+        }
+        return null
+    }
+
+    while (offset < descriptor.length) {
+        const prefix = descriptor[offset]
+        if (prefix === 0xfe) {
+            if (offset + 3 > descriptor.length) break
+            const dataSize = descriptor[offset + 1]
+            if (offset + 3 + dataSize > descriptor.length) break
+            offset += 3 + dataSize
+            continue
+        }
+
+        const sizeCode = prefix & 0x03
+        const dataSize = sizeCode === 3 ? 4 : sizeCode
+        const type = (prefix >> 2) & 0x03
+        const tag = (prefix >> 4) & 0x0f
+        if (offset + 1 + dataSize > descriptor.length) break
+
+        let value = 0
+        if (dataSize === 1) value = descriptor[offset + 1]
+        else if (dataSize === 2) value = descriptor.readUInt16LE(offset + 1)
+        else if (dataSize === 4) value = descriptor.readUInt32LE(offset + 1)
+
+        if (type === 1) {
+            // Global items
+            if (tag === 0x00) usagePage = value
+            else if (tag === 0x01) logicalMin = decodeHidSignedItemValue(value, dataSize)
+            else if (tag === 0x02) logicalMax = decodeHidSignedItemValue(value, dataSize)
+            else if (tag === 0x03) physicalMin = decodeHidSignedItemValue(value, dataSize)
+            else if (tag === 0x04) physicalMax = decodeHidSignedItemValue(value, dataSize)
+            else if (tag === 0x05) unitExponent = value
+            else if (tag === 0x06) unit = value
+            else if (tag === 0x07) reportSize = value
+            else if (tag === 0x08) reportId = value
+            else if (tag === 0x09) reportCount = value
+            else if (tag === 0x0a) {
+                globalStack.push({
+                    usagePage, reportSize, reportCount, reportId,
+                    logicalMin, logicalMax, physicalMin, physicalMax, unit, unitExponent
+                })
+            } else if (tag === 0x0b && globalStack.length > 0) {
+                const popped = globalStack.pop()
+                usagePage = popped.usagePage
+                reportSize = popped.reportSize
+                reportCount = popped.reportCount
+                reportId = popped.reportId
+                logicalMin = popped.logicalMin
+                logicalMax = popped.logicalMax
+                physicalMin = popped.physicalMin
+                physicalMax = popped.physicalMax
+                unit = popped.unit
+                unitExponent = popped.unitExponent
+            }
+        } else if (type === 2) {
+            // Local items
+            if (tag === 0x00) {
+                const page = dataSize === 4 ? ((value >>> 16) & 0xffff) : usagePage
+                const usage = dataSize === 4 ? (value & 0xffff) : value
+                localUsages.push({ page, usage })
+            } else if (tag === 0x01) {
+                usageMinPage = dataSize === 4 ? ((value >>> 16) & 0xffff) : usagePage
+                usageMin = dataSize === 4 ? (value & 0xffff) : value
+            } else if (tag === 0x02) {
+                usageMaxPage = dataSize === 4 ? ((value >>> 16) & 0xffff) : usagePage
+                usageMax = dataSize === 4 ? (value & 0xffff) : value
+            }
+        } else if (type === 0) {
+            // Main items
+            if (tag === 0x0a) {
+                const colUsage = localUsages[0] || { page: usagePage, usage: 0 }
+                collectionStack.push({ page: colUsage.page, usage: colUsage.usage })
+            } else if (tag === 0x0c) {
+                if (collectionStack.length > 0) collectionStack.pop()
+            } else if (tag === 0x08) {
+                // Input item
+                const totalBits = reportSize * reportCount
+                const startBit = inputBitOffsets.has(reportId)
+                    ? inputBitOffsets.get(reportId)
+                    : (reportId > 0 ? 8 : 0)
+
+                const isData = (value & 0x01) === 0
+                if (isData && isInsideOrientationCollection() && reportSize > 0 && reportCount > 0) {
+                    const decodedExp = decodeHidUnitExponent(unitExponent)
+                    for (let i = 0; i < reportCount; i++) {
+                        const fieldUsage = resolveFieldUsage(i)
+                        if (!fieldUsage || fieldUsage.page !== HID_USAGE_PAGE_SENSORS) continue
+
+                        const fieldInfo = {
+                            bitOffset: startBit + (i * reportSize),
+                            bitSize: reportSize,
+                            logicalMin,
+                            logicalMax,
+                            physicalMin,
+                            physicalMax,
+                            unit,
+                            unitExponent: decodedExp
+                        }
+
+                        if (fieldUsage.usage === HID_USAGE_SENSOR_DATA_TILT_X) {
+                            getOrCreateReportSpec(reportId).tiltX = fieldInfo
+                        } else if (fieldUsage.usage === HID_USAGE_SENSOR_DATA_TILT_Y) {
+                            getOrCreateReportSpec(reportId).tiltY = fieldInfo
+                        } else if (fieldUsage.usage === HID_USAGE_SENSOR_DATA_TILT_Z) {
+                            getOrCreateReportSpec(reportId).tiltZ = fieldInfo
+                        }
+                    }
+                }
+
+                inputBitOffsets.set(reportId, startBit + totalBits)
+            }
+            clearLocals()
+        }
+
+        offset += 1 + dataSize
+    }
+
+    for (const [id, spec] of reportSpecs.entries()) {
+        if (!spec.tiltX && !spec.tiltY && !spec.tiltZ) continue
+        const lastBit = Math.max(
+            inputBitOffsets.get(id) || 0,
+            spec.tiltX ? (spec.tiltX.bitOffset + spec.tiltX.bitSize) : 0,
+            spec.tiltY ? (spec.tiltY.bitOffset + spec.tiltY.bitSize) : 0,
+            spec.tiltZ ? (spec.tiltZ.bitOffset + spec.tiltZ.bitSize) : 0
+        )
+        spec.reportByteLength = Math.ceil(lastBit / 8)
+        return spec
+    }
+
+    return null
+}
+
+function readOrientationField(buffer, fieldSpec) {
+    if (!fieldSpec) return null
+    const rawUnsigned = readUnsignedBitsLE(buffer, fieldSpec.bitOffset, fieldSpec.bitSize)
+    const raw = fieldSpec.logicalMin < 0
+        ? signExtendBits(rawUnsigned, fieldSpec.bitSize)
+        : rawUnsigned
+    const scale = fieldSpec.unitExponent ? Math.pow(10, fieldSpec.unitExponent) : 1
+    return raw * scale
+}
+
+function parseOrientationReport(buffer, spec) {
+    if (!Buffer.isBuffer(buffer) || !spec || (!spec.tiltX && !spec.tiltY && !spec.tiltZ)) {
+        throw new Error("Invalid Apple display orientation input report")
+    }
+    if (spec.reportId > 0 && buffer.length > 0 && buffer[0] !== spec.reportId) {
+        throw new Error(`Unexpected Apple orientation report ID (expected ${spec.reportId}, got ${buffer[0]})`)
+    }
+    if (spec.reportByteLength > 0 && buffer.length < spec.reportByteLength) {
+        throw new RangeError(`Apple orientation report too short (need ${spec.reportByteLength} bytes, got ${buffer.length})`)
+    }
+
+    return {
+        reportId: spec.reportId,
+        tiltX: readOrientationField(buffer, spec.tiltX),
+        tiltY: readOrientationField(buffer, spec.tiltY),
+        tiltZ: readOrientationField(buffer, spec.tiltZ),
+        rawHex: buffer.toString("hex")
+    }
+}
+
+async function discoverOrientationSpec(dev, log = console.log) {
+    if (isDeviceInTimeoutCooldown(dev)) return null
+
+    const interfaces = Array.isArray(dev.interfaces) ? dev.interfaces : []
+    const hidInterfaces = interfaces.filter(iface => iface?.descriptor?.bInterfaceClass === USB_CLASS_HID)
+    let consecutiveTimeouts = 0
+
+    for (const candidate of hidInterfaces) {
+        const ifaceNumber = typeof candidate.interfaceNumber === "number"
+            ? candidate.interfaceNumber
+            : candidate.descriptor?.bInterfaceNumber
+        if (typeof ifaceNumber !== "number") continue
+
+        let claimed = false
+        try {
+            candidate.claim()
+            claimed = true
+
+            const reportDescLength = getHidReportDescriptorLength(candidate.descriptor?.extra)
+            const reportDesc = await controlTransferAsync(
+                dev,
+                0x81,
+                USB_REQUEST_GET_DESCRIPTOR,
+                (USB_DESCRIPTOR_TYPE_REPORT << 8),
+                ifaceNumber,
+                reportDescLength
+            )
+            consecutiveTimeouts = 0
+
+            const parsed = parseOrientationHidDescriptor(reportDesc)
+            if (parsed) {
+                clearDeviceTimeoutCooldown(dev)
+                return { interfaceNumber: ifaceNumber, ...parsed }
+            }
+        } catch (e) {
+            log(`Apple Orientation HID probe failed on interface ${ifaceNumber}`, e)
+            if (isLibusbTimeoutError(e)) {
+                consecutiveTimeouts++
+                if (consecutiveTimeouts >= CONSECUTIVE_HID_TIMEOUT_ABORT) {
+                    markDeviceTimeoutCooldown(dev)
+                    log("Apple Orientation USB HID control pipe timed out repeatedly; aborting remaining interface probes.")
+                    break
+                }
+            } else {
+                consecutiveTimeouts = 0
+            }
+        } finally {
+            if (claimed) {
+                try {
+                    await releaseInterfaceAsync(candidate)
+                } catch (e) {
+                    log(`Apple Orientation interface ${ifaceNumber} release failed`, e)
+                }
+            }
+        }
+    }
+
+    return null
+}
+
+async function readDeviceOrientation(dev, options = {}) {
+    const log = options.log || console.log
+    const runExclusive = options.mutex || getDeviceMutex(dev)
+    const desc = dev.deviceDescriptor
+    const productId = desc?.idProduct ?? 0
+    const modelName = APPLE_ALS_MODEL_NAMES[productId] || "Apple Display"
+
+    if (isDeviceInTimeoutCooldown(dev)) {
+        return null
+    }
+
+    return runExclusive(async () => {
+        let opened = false
+        let iface = null
+        try {
+            dev.open()
+            opened = true
+
+            let spec = options.skipCache ? undefined : getCachedOrientationSpec(dev)
+            if (spec === undefined) {
+                spec = await discoverOrientationSpec(dev, log)
+                if (!options.skipCache && !isDeviceInTimeoutCooldown(dev)) {
+                    setCachedOrientationSpec(dev, spec)
+                }
+            }
+            if (!spec) return null
+
+            iface = dev.interface(spec.interfaceNumber)
+            iface.claim()
+
+            const report = await controlTransferAsync(
+                dev,
+                0x80 | HID_REQUEST_TYPE_CLASS_INTERFACE,
+                HID_GET_REPORT,
+                HID_REPORT_TYPE_INPUT | spec.reportId,
+                spec.interfaceNumber,
+                spec.reportByteLength
+            )
+            const parsed = parseOrientationReport(report, spec)
+            return {
+                supported: true,
+                productId,
+                modelName,
+                interfaceNumber: spec.interfaceNumber,
+                ...parsed
+            }
+        } catch (e) {
+            clearCachedOrientationSpec(dev)
+            log(`Apple Orientation read failed on PID 0x${productId.toString(16)}`, e)
+            return null
+        } finally {
+            if (iface) {
+                try {
+                    await releaseInterfaceAsync(iface)
+                } catch (e) {
+                    log("Apple Orientation interface release failed", e)
+                }
+            }
+            if (opened) {
+                try {
+                    dev.close()
+                } catch (e) {}
+            }
+        }
+    })
+}
+
+async function readAppleOrientationBySerial(serial, options = {}) {
+    const dev = await findAppleUsbDeviceBySerial(serial, options)
+    if (!dev) return null
+    if (!isSupportedOrientationAppleDisplay(dev.deviceDescriptor)) return null
+    return readDeviceOrientation(dev, options)
+}
+
+async function readAppleDisplayOrientations(options = {}) {
+    const log = options.log || console.log
+    try {
+        const usb = options.usb || require("usb")
+        const allDevices = usb.getDeviceList()
+        pruneStaleDeviceCaches(allDevices)
+        const devices = allDevices.filter(dev => isSupportedOrientationAppleDisplay(dev?.deviceDescriptor))
+        const readings = []
+        for (const dev of devices) {
+            const reading = await readDeviceOrientation(dev, options)
+            if (reading) readings.push(reading)
+        }
+        return readings
+    } catch (e) {
+        log("Apple Orientation enumeration failed", e)
         return []
     }
 }
@@ -1920,6 +2351,7 @@ async function setDeviceReferenceMode(dev, targetIndex, options = {}) {
     // Clear cached interface specs since Pro Display XDR re-enumerates USB after switching modes.
     clearCachedRefModeSpec(dev)
     clearCachedAlsSpecs(dev)
+    clearCachedOrientationSpec(dev)
     return result
 }
 
@@ -2072,6 +2504,10 @@ module.exports = {
     HID_REPORT_TYPE_INPUT,
     HID_USAGE_PAGE_SENSORS,
     HID_USAGE_SENSOR_AMBIENT_LIGHT,
+    HID_USAGE_SENSOR_ORIENTATION,
+    HID_USAGE_SENSOR_DATA_TILT_X,
+    HID_USAGE_SENSOR_DATA_TILT_Y,
+    HID_USAGE_SENSOR_DATA_TILT_Z,
     HID_USAGE_SENSOR_DATA_ILLUMINANCE,
     HID_USAGE_SENSOR_DATA_COLOR_TEMP,
     HID_USAGE_SENSOR_DATA_CHROMA_X,
@@ -2111,6 +2547,7 @@ module.exports = {
     getAppleDisplayProfile,
     isSupportedFallbackAppleDisplay,
     isSupportedAlsAppleDisplay,
+    isSupportedOrientationAppleDisplay,
     isSupportedReferenceModeAppleDisplay,
     percentToRawBrightness,
     rawBrightnessToPercent,
@@ -2123,6 +2560,12 @@ module.exports = {
     parseAmbientLightHidDescriptor,
     parseAmbientLightReport,
     selectAmbientLightLux,
+    parseOrientationHidDescriptor,
+    parseOrientationReport,
+    discoverOrientationSpec,
+    readDeviceOrientation,
+    readAppleOrientationBySerial,
+    readAppleDisplayOrientations,
     parseReferenceModesHidDescriptor,
     parseReferenceModeCapabilitiesReport,
     buildActiveReferenceModeReport,

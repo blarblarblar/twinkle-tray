@@ -250,6 +250,13 @@ ipc.on('reference-mode-status', (event, status) => {
     }))
 })
 
+ipc.on('apple-rotation-status', (event, status) => {
+    window.appleRotationStatus = status || null
+    window.dispatchEvent(new CustomEvent('appleRotationStatusUpdated', {
+        detail: status || null
+    }))
+})
+
 // Request startup data
 window.addEventListener("DOMContentLoaded", () => {
     window.document.body.dataset.nativeMica = (getArgumentVars().useNativeMica ? "true" : "false")
@@ -314,6 +321,7 @@ window.refreshReferenceModes = (monitor = null) => {
     ipc.send("refresh-reference-modes", { monitor })
 }
 window.referenceModeStatus = null
+window.appleRotationStatus = null
 
 window.addEventListener("set-volume", e => {
     const { monitor, value } = e.detail

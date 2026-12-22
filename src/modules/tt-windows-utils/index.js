@@ -24,7 +24,9 @@ module.exports = {
         getTaskbarEnvironment: WindowUtils.getTaskbarEnvironment,
         syncOwnNotifyIconSnapshot: WindowUtils.syncOwnNotifyIconSnapshot,
         watchPersonalizeTheme: WindowUtils.watchPersonalizeTheme,
-        unwatchPersonalizeTheme: WindowUtils.unwatchPersonalizeTheme
+        unwatchPersonalizeTheme: WindowUtils.unwatchPersonalizeTheme,
+        getDisplayOrientation: WindowUtils.getDisplayOrientation,
+        setDisplayOrientation: WindowUtils.setDisplayOrientation
     },
     PowerEvents: {
         registerPowerSettingNotifications: PowerEvents.registerPowerSettingNotifications,

@@ -163,7 +163,8 @@ export default class SettingsWindow extends PureComponent {
             addFeatureError: false,
             ddcSafetyStatus: false,
             appleWinUsbMissing: [],
-            referenceModeStatus: window.referenceModeStatus || null
+            referenceModeStatus: window.referenceModeStatus || null,
+            appleRotationStatus: window.appleRotationStatus || null
         }
         this.numMonitors = 0
         this.downKeys = {}
@@ -228,12 +229,15 @@ export default class SettingsWindow extends PureComponent {
         window.ipc.send('request-apple-winusb-status')
         window.addEventListener("referenceModeStatusUpdated", this.recievedReferenceModeStatus)
         window.ipc.send('request-reference-mode-status')
+        window.addEventListener("appleRotationStatusUpdated", this.recievedAppleRotationStatus)
+        window.ipc.send('request-apple-rotation-status')
         window.reactReady = true
     }
 
     componentWillUnmount() {
         window.removeEventListener("nativeBrightnessKey", this.recievedNativeBrightnessKey)
         window.removeEventListener("referenceModeStatusUpdated", this.recievedReferenceModeStatus)
+        window.removeEventListener("appleRotationStatusUpdated", this.recievedAppleRotationStatus)
         window.ipc.removeListener('apple-winusb-status', this.recievedAppleWinUsbStatus)
         window.ipc.send("set-native-hotkey-recording", false)
     }
@@ -932,6 +936,8 @@ export default class SettingsWindow extends PureComponent {
                     const features = this.state?.rawSettings.monitorFeatures[monitor.hwid[1]]
                     const flyoutRefModeEnabled = this.state?.rawSettings?.appleReferenceModeFlyout?.[monitor.key] !== false
                     const pauseLightSensorInLockedReferenceMode = this.state?.rawSettings?.pauseLightSensorInLockedReferenceMode !== false
+                    const autoRotateEnabled = Boolean(this.state?.rawSettings?.appleAutoRotateDisplays?.[monitor.key])
+                    const autoRotateInvertPortrait = Boolean(this.state?.rawSettings?.appleAutoRotateInvertPortrait?.[monitor.key])
                     return (
                         <MonitorFeatures
                             key={monitor.key}
@@ -942,8 +948,11 @@ export default class SettingsWindow extends PureComponent {
                             T={T}
                             onChange={onChange}
                             referenceModeStatus={this.state.referenceModeStatus}
+                            appleRotationStatus={this.state.appleRotationStatus}
                             flyoutRefModeEnabled={flyoutRefModeEnabled}
                             pauseLightSensorInLockedReferenceMode={pauseLightSensorInLockedReferenceMode}
+                            autoRotateEnabled={autoRotateEnabled}
+                            autoRotateInvertPortrait={autoRotateInvertPortrait}
                             onToggleFlyoutRefMode={(mon, checked) => {
                                 const appleReferenceModeFlyout = Object.assign({}, this.state.rawSettings?.appleReferenceModeFlyout)
                                 appleReferenceModeFlyout[mon.key] = checked
@@ -951,6 +960,16 @@ export default class SettingsWindow extends PureComponent {
                             }}
                             onTogglePauseAlsLocked={(checked) => {
                                 this.setSetting("pauseLightSensorInLockedReferenceMode", checked)
+                            }}
+                            onToggleAutoRotate={(mon, checked) => {
+                                const appleAutoRotateDisplays = Object.assign({}, this.state.rawSettings?.appleAutoRotateDisplays)
+                                appleAutoRotateDisplays[mon.key] = checked
+                                this.setSetting("appleAutoRotateDisplays", appleAutoRotateDisplays)
+                            }}
+                            onToggleAutoRotateInvert={(mon, checked) => {
+                                const appleAutoRotateInvertPortrait = Object.assign({}, this.state.rawSettings?.appleAutoRotateInvertPortrait)
+                                appleAutoRotateInvertPortrait[mon.key] = checked
+                                this.setSetting("appleAutoRotateInvertPortrait", appleAutoRotateInvertPortrait)
                             }}
                             onAddFeature={() => {
                             this.setState({
@@ -1421,6 +1440,10 @@ export default class SettingsWindow extends PureComponent {
 
     recievedReferenceModeStatus = (e) => {
         this.setState({ referenceModeStatus: e.detail || null })
+    }
+
+    recievedAppleRotationStatus = (e) => {
+        this.setState({ appleRotationStatus: e.detail || null })
     }
 
 

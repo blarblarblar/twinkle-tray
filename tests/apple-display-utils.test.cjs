@@ -620,6 +620,7 @@ function loadMonitorsAppleFunctions({ sdctl, usb }) {
                         appleDisplayUtils.getFallbackAppleDisplays(existingSerials, { usb, log: () => {} })
                 }
             }
+            if (specifier === './pro-stand-rotation') return require(path.join(root, 'src/pro-stand-rotation'))
             if (specifier === 'studio-display-control') return sdctl
             throw new Error(`Unexpected require in Monitors Apple test: ${specifier}`)
         }

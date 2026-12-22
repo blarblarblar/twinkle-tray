@@ -4,6 +4,7 @@ import TranslateReact from "../TranslateReact"
 import { displayLevel, getHDRSummary } from "./utilts/monitor.util"
 const { scaleVolume, unscaleVolume } = require("../volume-utils")
 const { scaleFeature, unscaleFeature } = require("../feature-utils")
+const { getOrientationLabel, classifyOrientationAngle, extractRollAngle } = require("../pro-stand-rotation")
 
 export default function MonitorInfo(props) {
     const { monitor, name } = props
@@ -135,6 +136,15 @@ export default function MonitorInfo(props) {
                 {monitor.referenceModes?.supported && monitor.referenceModes.activePreset?.name ? (
                     <><br />{T.t("SETTINGS_REF_MODE_DETAIL_LABEL")}: <b>{monitor.referenceModes.activePreset.name}</b></>
                 ) : null}
+                {monitor.orientationSupported && monitor.appleOrientation ? (() => {
+                    const rollAngle = extractRollAngle(monitor.appleOrientation)
+                    if (rollAngle === null) return null
+                    const invertPortrait = Boolean(window.settings?.appleAutoRotateInvertPortrait?.[monitor.key])
+                    const orient = classifyOrientationAngle(rollAngle, monitor.displayOrientation ?? 0, { invertPortrait })
+                    return (
+                        <><br />{T.t("SETTINGS_AUTO_ROTATE_DETAIL_LABEL")}: <b>{getOrientationLabel(orient)} ({Math.round(rollAngle)}°)</b></>
+                    )
+                })() : null}
             </p>
             {extraHTML}
         </div>

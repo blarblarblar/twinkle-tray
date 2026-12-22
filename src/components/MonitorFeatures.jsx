@@ -4,6 +4,7 @@ import { SettingsOption, SettingsChild } from "./SettingsOption";
 import Slider from "./Slider"
 import VCP from "../vcp-codes"
 const { getVolumeMaximum } = require("../volume-utils")
+const { getOrientationLabel, classifyOrientationAngle, extractRollAngle } = require("../pro-stand-rotation")
 const ignoreCodes = ["0x10", "0x12", "0x13", "0x62", "0xD6", "0x60"]
 
 const deleteIcon = (<span className="icon" dangerouslySetInnerHTML={{ __html: "&#xE74D;" }}></span>)
@@ -193,7 +194,9 @@ export default function MonitorFeatures(props) {
 
     } else if (monitor.type === "studio-display") {
         const refModes = monitor.referenceModes
+        let hasAppleFeatures = false
         if (refModes?.supported) {
+            hasAppleFeatures = true
             const flyoutEnabled = props.flyoutRefModeEnabled !== false
             const pauseAlsLocked = props.pauseLightSensorInLockedReferenceMode !== false
             const activeIdx = refModes.activeIndex ?? 0
@@ -313,7 +316,84 @@ export default function MonitorFeatures(props) {
                     ) : null}
                 </SettingsOption>
             )
-        } else {
+        }
+        if (monitor.orientationSupported) {
+            hasAppleFeatures = true
+            const autoRotateEnabled = Boolean(props.autoRotateEnabled)
+            const invertPortrait = Boolean(props.autoRotateInvertPortrait)
+            const rotStatus = (
+                props.appleRotationStatus &&
+                (props.appleRotationStatus.monitorId === monitor.id || props.appleRotationStatus.monitorKey === monitor.key)
+            ) ? props.appleRotationStatus : null
+
+            const rollAngle = extractRollAngle(monitor.appleOrientation)
+            const classified = rollAngle !== null
+                ? classifyOrientationAngle(rollAngle, monitor.displayOrientation ?? 0, { invertPortrait })
+                : null
+            const sensorReadout = rollAngle !== null
+                ? `${getOrientationLabel(classified)} (${Math.round(rollAngle)}°)`
+                : null
+
+            let rotStatusNotice = null
+            if (rotStatus?.status === "ramping-xdr") {
+                rotStatusNotice = T.t("SETTINGS_AUTO_ROTATE_STATUS_RAMPING")
+            } else if (rotStatus?.status === "rotating") {
+                rotStatusNotice = T.t("SETTINGS_AUTO_ROTATE_STATUS_ROTATING", rotStatus.targetLabel || "")
+            } else if (rotStatus?.status === "done") {
+                rotStatusNotice = T.t("SETTINGS_AUTO_ROTATE_STATUS_ROTATED", rotStatus.targetLabel || "")
+            } else if (rotStatus?.status === "error") {
+                rotStatusNotice = `${T.t("SETTINGS_AUTO_ROTATE_STATUS_ERROR")}${rotStatus.code !== undefined ? ` (code ${rotStatus.code})` : ""}`
+            }
+
+            extraHTML.push(
+                <SettingsOption
+                    className="monitor-feature-item apple-auto-rotate-option"
+                    key="apple-auto-rotate"
+                    icon="E7AD"
+                    title={T.t("SETTINGS_AUTO_ROTATE_TITLE")}
+                    description={T.t("SETTINGS_AUTO_ROTATE_DESC")}
+                    expandable={true}
+                    startExpanded={autoRotateEnabled}
+                    input={
+                        <div className="inputToggle-generic">
+                            <input
+                                type="checkbox"
+                                checked={autoRotateEnabled}
+                                data-checked={autoRotateEnabled}
+                                onChange={(e) => props.onToggleAutoRotate?.(monitor, e.target.checked)}
+                            />
+                        </div>
+                    }
+                >
+                    <SettingsChild
+                        title={T.t("SETTINGS_AUTO_ROTATE_INVERT_TITLE")}
+                        description={T.t("SETTINGS_AUTO_ROTATE_INVERT_DESC")}
+                        input={
+                            <div className="inputToggle-generic">
+                                <input
+                                    type="checkbox"
+                                    checked={invertPortrait}
+                                    data-checked={invertPortrait}
+                                    onChange={(e) => props.onToggleAutoRotateInvert?.(monitor, e.target.checked)}
+                                />
+                            </div>
+                        }
+                    />
+                    {(sensorReadout || rotStatusNotice) ? (
+                        <SettingsChild
+                            description={
+                                <>
+                                    {sensorReadout ? (<>{T.t("SETTINGS_AUTO_ROTATE_SENSOR_LABEL")}: <b>{sensorReadout}</b></>) : null}
+                                    {sensorReadout && rotStatusNotice ? <br /> : null}
+                                    {rotStatusNotice ? (<b>{rotStatusNotice}</b>) : null}
+                                </>
+                            }
+                        />
+                    ) : null}
+                </SettingsOption>
+            )
+        }
+        if (!hasAppleFeatures) {
             extraHTML.push(<p key="studio-display">Brightness is available for this Studio Display from the brightness panel. DDC/CI features are not supported.</p>)
         }
     } else {

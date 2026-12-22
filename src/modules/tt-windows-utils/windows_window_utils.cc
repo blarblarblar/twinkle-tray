@@ -779,6 +779,222 @@ Napi::Boolean UnwatchPersonalizeTheme(const Napi::CallbackInfo& info)
     return Napi::Boolean::New(info.Env(), true);
 }
 
+namespace {
+
+bool MatchesDisplayQueryW(const std::wstring& queryLower,
+                          const std::wstring& adapterLower,
+                          const std::wstring& monitorIdLower)
+{
+    if (queryLower.empty()) {
+        return false;
+    }
+    if (queryLower == adapterLower) {
+        return true;
+    }
+    if (!monitorIdLower.empty()) {
+        if (monitorIdLower == queryLower) {
+            return true;
+        }
+        if (monitorIdLower.rfind(queryLower, 0) == 0) {
+            if (monitorIdLower.size() == queryLower.size()
+                || monitorIdLower[queryLower.size()] == L'#'
+                || monitorIdLower[queryLower.size()] == L'\\') {
+                return true;
+            }
+        }
+        // Also support matching by display instance token (e.g. "5&871a489&0&uid4353")
+        if (queryLower.find(L'#') == std::wstring::npos
+            && queryLower.find(L'\\') == std::wstring::npos
+            && monitorIdLower.find(L"#" + queryLower + L"#") != std::wstring::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ResolveDisplayAdapterNameW(const std::wstring& query, std::wstring* outAdapterName)
+{
+    if (query.empty() || outAdapterName == nullptr) {
+        return false;
+    }
+    const std::wstring queryLower = ToLowerWide(TrimWide(query));
+    if (queryLower.empty()) {
+        return false;
+    }
+
+    DISPLAY_DEVICEW adapter = {};
+    adapter.cb = sizeof(DISPLAY_DEVICEW);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &adapter, 0); ++i) {
+        if ((adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) {
+            adapter = {};
+            adapter.cb = sizeof(DISPLAY_DEVICEW);
+            continue;
+        }
+
+        std::wstring adapterName(adapter.DeviceName);
+        std::wstring adapterLower = ToLowerWide(adapterName);
+        if (queryLower == adapterLower) {
+            *outAdapterName = adapterName;
+            return true;
+        }
+
+        DISPLAY_DEVICEW monitorDev = {};
+        monitorDev.cb = sizeof(DISPLAY_DEVICEW);
+        for (DWORD j = 0;
+             EnumDisplayDevicesW(adapter.DeviceName, j, &monitorDev, EDD_GET_DEVICE_INTERFACE_NAME);
+             ++j) {
+            std::wstring monitorIdLower = ToLowerWide(std::wstring(monitorDev.DeviceID));
+            if (MatchesDisplayQueryW(queryLower, adapterLower, monitorIdLower)) {
+                *outAdapterName = adapterName;
+                return true;
+            }
+            monitorDev = {};
+            monitorDev.cb = sizeof(DISPLAY_DEVICEW);
+        }
+
+        adapter = {};
+        adapter.cb = sizeof(DISPLAY_DEVICEW);
+    }
+
+    return false;
+}
+
+std::string WideToUtf8(const std::wstring& wide)
+{
+    if (wide.empty()) {
+        return std::string();
+    }
+    int needed = WideCharToMultiByte(
+      CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return std::string();
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(
+      CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), &out[0], needed, nullptr, nullptr);
+    return out;
+}
+
+} // namespace
+
+Napi::Value GetDisplayOrientation(const Napi::CallbackInfo& info)
+{
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsString()) {
+        return env.Null();
+    }
+
+    std::wstring query = Utf8ToWide(info[0].As<Napi::String>().Utf8Value());
+    std::wstring adapterName;
+    if (!ResolveDisplayAdapterNameW(query, &adapterName)) {
+        return env.Null();
+    }
+
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(DEVMODEW);
+    if (!EnumDisplaySettingsExW(adapterName.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+        return env.Null();
+    }
+
+    Napi::Object result = Napi::Object::New(env);
+    result.Set("deviceName", Napi::String::New(env, WideToUtf8(adapterName)));
+    result.Set("orientation", Napi::Number::New(env, static_cast<uint32_t>(dm.dmDisplayOrientation)));
+    result.Set("width", Napi::Number::New(env, static_cast<uint32_t>(dm.dmPelsWidth)));
+    result.Set("height", Napi::Number::New(env, static_cast<uint32_t>(dm.dmPelsHeight)));
+    result.Set("frequency", Napi::Number::New(env, static_cast<uint32_t>(dm.dmDisplayFrequency)));
+    result.Set("bitsPerPel", Napi::Number::New(env, static_cast<uint32_t>(dm.dmBitsPerPel)));
+    return result;
+}
+
+Napi::Object SetDisplayOrientation(const Napi::CallbackInfo& info)
+{
+    Napi::Env env = info.Env();
+    Napi::Object result = Napi::Object::New(env);
+    result.Set("ok", Napi::Boolean::New(env, false));
+
+    if (info.Length() < 2 || !info[0].IsString() || !info[1].IsNumber()) {
+        result.Set("stage", Napi::String::New(env, "args"));
+        result.Set("code", Napi::Number::New(env, static_cast<int32_t>(DISP_CHANGE_BADPARAM)));
+        return result;
+    }
+
+    const double rawOrientation = info[1].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(rawOrientation) || std::trunc(rawOrientation) != rawOrientation
+        || rawOrientation < DMDO_DEFAULT || rawOrientation > DMDO_270) {
+        result.Set("stage", Napi::String::New(env, "args"));
+        result.Set("code", Napi::Number::New(env, static_cast<int32_t>(DISP_CHANGE_BADPARAM)));
+        return result;
+    }
+    const DWORD targetOrientation = static_cast<DWORD>(rawOrientation);
+
+    std::wstring query = Utf8ToWide(info[0].As<Napi::String>().Utf8Value());
+    std::wstring adapterName;
+    if (!ResolveDisplayAdapterNameW(query, &adapterName)) {
+        result.Set("stage", Napi::String::New(env, "resolve"));
+        result.Set("code", Napi::Number::New(env, static_cast<int32_t>(DISP_CHANGE_BADMODE)));
+        return result;
+    }
+
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(DEVMODEW);
+    if (!EnumDisplaySettingsExW(adapterName.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0)) {
+        result.Set("stage", Napi::String::New(env, "query"));
+        result.Set("code", Napi::Number::New(env, static_cast<int32_t>(DISP_CHANGE_FAILED)));
+        return result;
+    }
+
+    const DWORD previousOrientation = dm.dmDisplayOrientation;
+    result.Set("deviceName", Napi::String::New(env, WideToUtf8(adapterName)));
+    result.Set("previousOrientation", Napi::Number::New(env, static_cast<uint32_t>(previousOrientation)));
+
+    if (previousOrientation == targetOrientation) {
+        result.Set("ok", Napi::Boolean::New(env, true));
+        result.Set("unchanged", Napi::Boolean::New(env, true));
+        result.Set("stage", Napi::String::New(env, "noop"));
+        result.Set("code", Napi::Number::New(env, static_cast<int32_t>(DISP_CHANGE_SUCCESSFUL)));
+        result.Set("orientation", Napi::Number::New(env, static_cast<uint32_t>(targetOrientation)));
+        result.Set("width", Napi::Number::New(env, static_cast<uint32_t>(dm.dmPelsWidth)));
+        result.Set("height", Napi::Number::New(env, static_cast<uint32_t>(dm.dmPelsHeight)));
+        result.Set("frequency", Napi::Number::New(env, static_cast<uint32_t>(dm.dmDisplayFrequency)));
+        return result;
+    }
+
+    // Swap width and height when crossing landscape <-> portrait parity.
+    if ((previousOrientation % 2) != (targetOrientation % 2)) {
+        const DWORD temp = dm.dmPelsWidth;
+        dm.dmPelsWidth = dm.dmPelsHeight;
+        dm.dmPelsHeight = temp;
+    }
+    dm.dmDisplayOrientation = targetOrientation;
+    dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+    if (dm.dmDisplayFrequency > 0) {
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+    }
+    if (dm.dmBitsPerPel > 0) {
+        dm.dmFields |= DM_BITSPERPEL;
+    }
+
+    const LONG testCode = ChangeDisplaySettingsExW(
+      adapterName.c_str(), &dm, nullptr, CDS_TEST, nullptr);
+    if (testCode != DISP_CHANGE_SUCCESSFUL) {
+        result.Set("stage", Napi::String::New(env, "test"));
+        result.Set("code", Napi::Number::New(env, static_cast<int32_t>(testCode)));
+        return result;
+    }
+
+    const LONG applyCode = ChangeDisplaySettingsExW(
+      adapterName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    result.Set("ok", Napi::Boolean::New(env, applyCode == DISP_CHANGE_SUCCESSFUL));
+    result.Set("unchanged", Napi::Boolean::New(env, false));
+    result.Set("stage", Napi::String::New(env, "apply"));
+    result.Set("code", Napi::Number::New(env, static_cast<int32_t>(applyCode)));
+    result.Set("orientation", Napi::Number::New(env, static_cast<uint32_t>(targetOrientation)));
+    result.Set("width", Napi::Number::New(env, static_cast<uint32_t>(dm.dmPelsWidth)));
+    result.Set("height", Napi::Number::New(env, static_cast<uint32_t>(dm.dmPelsHeight)));
+    result.Set("frequency", Napi::Number::New(env, static_cast<uint32_t>(dm.dmDisplayFrequency)));
+    return result;
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports)
 {
     exports.Set("setWindowPos", Napi::Function::New(env, SetWindowPosition));
@@ -792,6 +1008,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports)
     exports.Set("syncOwnNotifyIconSnapshot", Napi::Function::New(env, SyncOwnNotifyIconSnapshot));
     exports.Set("watchPersonalizeTheme", Napi::Function::New(env, WatchPersonalizeTheme));
     exports.Set("unwatchPersonalizeTheme", Napi::Function::New(env, UnwatchPersonalizeTheme));
+    exports.Set("getDisplayOrientation", Napi::Function::New(env, GetDisplayOrientation));
+    exports.Set("setDisplayOrientation", Napi::Function::New(env, SetDisplayOrientation));
     return exports;
 }
 

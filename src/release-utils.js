@@ -170,7 +170,16 @@ function buildDiagReport({
         sdrNits: m.sdrNits ?? null,
         appleDisplayModel: m.appleDisplayModel || null,
         appleMaxNits: m.appleMaxNits ?? null,
-        appleReferenceMode: m.appleReferenceMode?.activePresetName || null
+        appleReferenceMode: m.appleReferenceMode?.activePresetName || null,
+        appleOrientationSupported: Boolean(m.orientationSupported),
+        appleOrientation: m.appleOrientation
+            ? {
+                tiltX: m.appleOrientation.tiltX ?? null,
+                tiltY: m.appleOrientation.tiltY ?? null,
+                tiltZ: m.appleOrientation.tiltZ ?? null,
+                displayOrientation: m.displayOrientation ?? null
+            }
+            : null
     }))
 
     return {

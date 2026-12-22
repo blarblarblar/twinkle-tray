@@ -123,6 +123,7 @@ const refreshCtx = new VerticalRefreshRateContext();
 
 const {WindowUtils, BrightnessKeys, MediaStatus, PowerEvents, AppStartup, DisplayBrightness} = require("tt-windows-utils")
 const {
+  isPointInsideRect,
   isRestrictedTrayHostEnvironment,
   resolveTaskbarLayout,
   computePanelBounds,
@@ -132,6 +133,15 @@ const {
 const {
   resolveReferenceModePreset
 } = require("./apple-display-utils")
+const {
+  DEFAULT_IDLE_POLL_MS,
+  DEFAULT_PENDING_POLL_MS,
+  DEFAULT_POST_ROTATE_USB_SETTLE_MS,
+  getOrientationLabel,
+  isAutoRotateEnabledForMonitor,
+  hasAnyAutoRotateEnabled,
+  createProStandRotationController
+} = require("./pro-stand-rotation")
 const setWindowPos = () => { }
 const AccentColors = require("windows-accent-colors")
 let acrylicModule = null
@@ -421,6 +431,7 @@ app.on('before-quit', (event) => {
   }
 
   isAppQuitting = true
+  stopProStandRotationLoop()
   flushPendingSettingsSync()
   try {
     if (typeof WindowUtils?.unwatchPersonalizeTheme === "function") {
@@ -1084,6 +1095,8 @@ const defaultSettings = {
   xdrBrightnessMaxNits: {},
   appleReferenceModeFlyout: {},
   pauseLightSensorInLockedReferenceMode: true,
+  appleAutoRotateDisplays: {},
+  appleAutoRotateInvertPortrait: {},
   checkForUpdates: false,
   dismissedUpdate: '',
   language: "system",
@@ -1631,6 +1644,10 @@ function processSettings(newSettings = {}, sendUpdate = true) {
     }
     if (newSettings.lightSensor) {
       lightSensor.changeSettings(newSettings.lightSensor);
+    }
+    if (newSettings.appleAutoRotateDisplays !== undefined
+      || newSettings.appleAutoRotateInvertPortrait !== undefined) {
+      syncProStandRotationSettings()
     }
 
     if (analyticsInterval) {
@@ -3010,6 +3027,394 @@ readAppleAmbientLightJob = async () => {
   })
 }
 
+let appleOrientationRequestId = 0
+function readAppleOrientationJob(serials = []) {
+  const requestId = ++appleOrientationRequestId
+  return new Promise((resolve) => {
+    let cleanup = () => { }
+    try {
+      const worker = monitorsThreadReal
+      if (!(worker?.connected && worker?.exitCode === null)) {
+        resolve({ readings: [], paused: true })
+        return
+      }
+      const listener = data => {
+        if (data?.requestId !== requestId) return
+        cleanup()
+        resolve({
+          readings: Array.isArray(data?.readings) ? data.readings : [],
+          paused: Boolean(data?.paused)
+        })
+      }
+      const workerStopped = () => {
+        cleanup()
+        resolve({ readings: [], paused: true })
+      }
+      const timeout = setTimeout(() => {
+        cleanup()
+        resolve({ readings: [], paused: true })
+      }, 6000)
+      cleanup = () => {
+        clearTimeout(timeout)
+        monitorsEventEmitter.removeListener("appleOrientation", listener)
+        worker.removeListener("exit", workerStopped)
+        worker.removeListener("error", workerStopped)
+      }
+      monitorsEventEmitter.on("appleOrientation", listener)
+      worker.once("exit", workerStopped)
+      worker.once("error", workerStopped)
+      worker.send({
+        type: "readAppleOrientation",
+        serials,
+        requestId
+      })
+    } catch (e) {
+      cleanup()
+      resolve({ readings: [], paused: true })
+    }
+  })
+}
+
+let appleOrientationPrepRequestId = 0
+function prepareAppleOrientationChangeJob(settleMs = DEFAULT_POST_ROTATE_USB_SETTLE_MS, timeoutMs = 8000) {
+  const requestId = ++appleOrientationPrepRequestId
+  return new Promise((resolve) => {
+    let cleanup = () => { }
+    try {
+      const worker = monitorsThreadReal
+      if (!(worker?.connected && worker?.exitCode === null)) {
+        resolve({ rampedXdr: false })
+        return
+      }
+      const listener = data => {
+        if (data?.requestId !== requestId) return
+        cleanup()
+        resolve({ rampedXdr: Boolean(data?.rampedXdr) })
+      }
+      const workerStopped = () => {
+        cleanup()
+        resolve({ rampedXdr: false })
+      }
+      const timeout = setTimeout(() => {
+        cleanup()
+        resolve({ rampedXdr: false })
+      }, timeoutMs)
+      cleanup = () => {
+        clearTimeout(timeout)
+        monitorsEventEmitter.removeListener("appleOrientationChangePrepared", listener)
+        worker.removeListener("exit", workerStopped)
+        worker.removeListener("error", workerStopped)
+      }
+      monitorsEventEmitter.on("appleOrientationChangePrepared", listener)
+      worker.once("exit", workerStopped)
+      worker.once("error", workerStopped)
+      worker.send({
+        type: "prepareAppleOrientationChange",
+        settleMs,
+        requestId
+      })
+    } catch (e) {
+      cleanup()
+      resolve({ rampedXdr: false })
+    }
+  })
+}
+
+const proStandRotationControllers = new Map()
+let proStandRotationTimer = null
+let proStandRotationInFlight = false
+let proStandRotationApplying = false
+let activeAppleRotationStatus = null
+let clearAppleRotationStatusTimer = null
+let isScreenLocked = false
+
+function emitAppleRotationStatus(status, autoClearMs = 0) {
+  if (clearAppleRotationStatusTimer) {
+    clearTimeout(clearAppleRotationStatusTimer)
+    clearAppleRotationStatusTimer = null
+  }
+  activeAppleRotationStatus = status || null
+  sendToAllWindows("apple-rotation-status", activeAppleRotationStatus)
+  if (autoClearMs > 0) {
+    clearAppleRotationStatusTimer = setTimeout(() => {
+      clearAppleRotationStatusTimer = null
+      activeAppleRotationStatus = null
+      sendToAllWindows("apple-rotation-status", null)
+    }, autoClearMs)
+  }
+}
+
+function getOrCreateProStandController(monitor) {
+  let controller = proStandRotationControllers.get(monitor.key)
+  const invertPortrait = Boolean(settings?.appleAutoRotateInvertPortrait?.[monitor.key])
+  if (!controller) {
+    let initialOrientation = null
+    try {
+      const current = typeof WindowUtils?.getDisplayOrientation === "function"
+        ? WindowUtils.getDisplayOrientation(monitor.id)
+        : null
+      if (current && Number.isInteger(current.orientation)) {
+        initialOrientation = current.orientation
+      }
+    } catch (e) { }
+    controller = createProStandRotationController({
+      initialOrientation,
+      invertPortrait
+    })
+    proStandRotationControllers.set(monitor.key, controller)
+  } else {
+    controller.setInvertPortrait(invertPortrait)
+  }
+  return controller
+}
+
+function stopProStandRotationLoop() {
+  if (proStandRotationTimer) {
+    clearTimeout(proStandRotationTimer)
+    proStandRotationTimer = null
+  }
+  for (const controller of proStandRotationControllers.values()) {
+    const state = controller.getState()
+    controller.reset(state.currentOrientation)
+  }
+}
+
+function syncProStandRotationSettings() {
+  for (const [key, controller] of proStandRotationControllers.entries()) {
+    const mon = monitors?.[key]
+    if (!isAutoRotateEnabledForMonitor(mon, settings)) {
+      proStandRotationControllers.delete(key)
+    } else {
+      controller.setInvertPortrait(Boolean(settings?.appleAutoRotateInvertPortrait?.[key]))
+    }
+  }
+  syncProStandRotationLoop()
+}
+
+function shouldRunProStandRotationLoop() {
+  if (isAppQuitting || isWindowsUserIdle || isScreenLocked || resumeRecoveryInProgress) return false
+  if (!monitorsThreadReady) return false
+  if (typeof WindowUtils?.setDisplayOrientation !== "function") return false
+  return hasAnyAutoRotateEnabled(monitors, settings)
+}
+
+function scheduleNextProStandRotationTick() {
+  if (proStandRotationTimer) {
+    clearTimeout(proStandRotationTimer)
+    proStandRotationTimer = null
+  }
+  if (!shouldRunProStandRotationLoop()) return
+
+  let hasPending = false
+  for (const controller of proStandRotationControllers.values()) {
+    if (controller.hasPendingCandidate()) {
+      hasPending = true
+      break
+    }
+  }
+  const delayMs = hasPending ? DEFAULT_PENDING_POLL_MS : DEFAULT_IDLE_POLL_MS
+  proStandRotationTimer = setTimeout(() => {
+    proStandRotationTimer = null
+    tickProStandRotation()
+  }, delayMs)
+}
+
+function syncProStandRotationLoop() {
+  if (!shouldRunProStandRotationLoop()) {
+    stopProStandRotationLoop()
+    return
+  }
+  if (!proStandRotationTimer && !proStandRotationInFlight && !proStandRotationApplying) {
+    scheduleNextProStandRotationTick()
+  }
+}
+
+function repositionAfterOrientationChange() {
+  try {
+    activePanelAnchorCursor = null
+    repositionPanel(null)
+    setTimeout(() => {
+      try { repositionPanel(null) } catch (e) { }
+    }, 500)
+  } catch (e) {
+    console.log("repositionAfterOrientationChange() failed", e)
+  }
+}
+
+async function applyProStandDisplayRotation(monitor, targetOrientation, controller) {
+  if (!monitor?.id || proStandRotationApplying) return
+  if (typeof WindowUtils?.setDisplayOrientation !== "function") return
+
+  proStandRotationApplying = true
+  const targetLabel = getOrientationLabel(targetOrientation)
+  try {
+    if (hasActiveXdrBoost()) {
+      emitAppleRotationStatus({
+        monitorId: monitor.id,
+        monitorKey: monitor.key,
+        status: "ramping-xdr",
+        targetOrientation,
+        targetLabel
+      })
+    }
+
+    const prep = await prepareAppleOrientationChangeJob(DEFAULT_POST_ROTATE_USB_SETTLE_MS)
+    if (prep?.rampedXdr) {
+      for (const key in monitors) {
+        const mon = monitors[key]
+        if (mon?.hdr === "active" && Number(mon?.sdrNits) > XDR_SDR_MAX_NITS) {
+          const xdrEnabled = isXdrEnabledForMonitor(mon, settings)
+          const maxNits = getXdrMaxNitsForMonitor(mon, settings)
+          mon.sdrNits = XDR_SDR_MAX_NITS
+          mon.sdrLevel = nitsToSdrLevel(XDR_SDR_MAX_NITS, xdrEnabled, maxNits)
+          if (settings.sdrAsMainSliderDisplays?.[mon.key]) {
+            mon.brightness = mon.sdrLevel
+          }
+        }
+      }
+      sendToAllWindows("monitors-updated", monitors)
+    }
+
+    emitAppleRotationStatus({
+      monitorId: monitor.id,
+      monitorKey: monitor.key,
+      status: "rotating",
+      targetOrientation,
+      targetLabel
+    })
+
+    const result = WindowUtils.setDisplayOrientation(monitor.id, targetOrientation)
+    console.log(`Pro Stand Auto-Rotation: ${monitor.name || monitor.key} -> ${targetLabel} (${targetOrientation})`, result)
+
+    if (result?.ok) {
+      controller.markRotationApplied(targetOrientation)
+      if (monitors?.[monitor.key]) {
+        monitors[monitor.key].displayOrientation = targetOrientation
+      }
+      repositionAfterOrientationChange()
+      sendToAllWindows("monitors-updated", monitors)
+      emitAppleRotationStatus({
+        monitorId: monitor.id,
+        monitorKey: monitor.key,
+        status: "done",
+        targetOrientation,
+        targetLabel
+      }, 2000)
+    } else {
+      controller.markRotationFailed()
+      emitAppleRotationStatus({
+        monitorId: monitor.id,
+        monitorKey: monitor.key,
+        status: "error",
+        code: result?.code ?? -1,
+        stage: result?.stage || "apply",
+        targetOrientation,
+        targetLabel
+      }, 4000)
+    }
+  } catch (e) {
+    console.log("applyProStandDisplayRotation() failed", e)
+    controller.markRotationFailed()
+    emitAppleRotationStatus({
+      monitorId: monitor.id,
+      monitorKey: monitor.key,
+      status: "error",
+      error: e?.message || String(e),
+      targetOrientation,
+      targetLabel
+    }, 4000)
+  } finally {
+    try {
+      if (monitorsThreadReal?.connected && monitorsThreadReal?.exitCode === null) {
+        monitorsThreadReal.send({
+          type: "finishAppleOrientationChange",
+          settleMs: DEFAULT_POST_ROTATE_USB_SETTLE_MS
+        })
+      }
+    } catch (e) { }
+    proStandRotationApplying = false
+  }
+}
+
+async function tickProStandRotation() {
+  if (proStandRotationInFlight || proStandRotationApplying) return
+  if (!shouldRunProStandRotationLoop()) return
+  if (monitorWorkerHasExclusiveWork()) {
+    scheduleNextProStandRotationTick()
+    return
+  }
+
+  const enabledMonitors = Object.values(monitors || {}).filter(
+    mon => isAutoRotateEnabledForMonitor(mon, settings) && mon.serial
+  )
+  if (enabledMonitors.length === 0) {
+    stopProStandRotationLoop()
+    return
+  }
+
+  proStandRotationInFlight = true
+  try {
+    const serials = enabledMonitors.map(mon => mon.serial)
+    const { readings, paused } = await readAppleOrientationJob(serials)
+    if (!paused && Array.isArray(readings) && readings.length > 0) {
+      let monitorsChanged = false
+      const now = Date.now()
+
+      for (const reading of readings) {
+        const mon = monitors?.[reading.monitorKey]
+          || enabledMonitors.find(m => m.serial === reading.serial)
+        if (!mon || !isAutoRotateEnabledForMonitor(mon, settings)) continue
+
+        let osOrientation = null
+        try {
+          const osInfo = typeof WindowUtils?.getDisplayOrientation === "function"
+            ? WindowUtils.getDisplayOrientation(mon.id)
+            : null
+          if (osInfo && Number.isInteger(osInfo.orientation)) {
+            osOrientation = osInfo.orientation
+          }
+        } catch (e) { }
+
+        const prevOrient = mon.appleOrientation
+        if (
+          !prevOrient
+          || prevOrient.tiltX !== reading.tiltX
+          || prevOrient.tiltY !== reading.tiltY
+          || prevOrient.tiltZ !== reading.tiltZ
+          || (osOrientation !== null && mon.displayOrientation !== osOrientation)
+        ) {
+          mon.appleOrientation = {
+            tiltX: reading.tiltX,
+            tiltY: reading.tiltY,
+            tiltZ: reading.tiltZ,
+            interfaceNumber: reading.interfaceNumber,
+            timestamp: reading.timestamp
+          }
+          if (osOrientation !== null) {
+            mon.displayOrientation = osOrientation
+          }
+          monitorsChanged = true
+        }
+
+        const controller = getOrCreateProStandController(mon)
+        const decision = controller.update(reading, osOrientation, now)
+        if (decision.action === "rotate") {
+          await applyProStandDisplayRotation(mon, decision.targetOrientation, controller)
+        }
+      }
+
+      if (monitorsChanged) {
+        sendToAllWindows("monitors-updated", monitors)
+      }
+    }
+  } catch (e) {
+    console.log("tickProStandRotation() failed", e)
+  } finally {
+    proStandRotationInFlight = false
+    scheduleNextProStandRotationTick()
+  }
+}
+
 enrichMonitorCapabilitiesJob = async (generation) => {
   return await new Promise((resolve, reject) => {
     let cleanup = () => { }
@@ -3324,6 +3729,7 @@ function commitRefreshedMonitors(newMonitors, oldMonitors = {}, readStartedAt = 
   monitors = newMonitors
   lastCompletedRefresh = Date.now()
   lightSensor.setMonitors(monitors)
+  syncProStandRotationSettings()
   flushDeferredFeatureUpdates()
 
   if (JSON.stringify(newMonitors) !== JSON.stringify(oldMonitors)) {
@@ -4348,6 +4754,10 @@ ipcMain.on('request-reference-mode-status', (e) => {
   e.sender.send('reference-mode-status', activeReferenceModeStatus)
 })
 
+ipcMain.on('request-apple-rotation-status', (e) => {
+  e.sender.send('apple-rotation-status', activeAppleRotationStatus)
+})
+
 ipcMain.on('get-window-history', () => sendToAllWindows('window-history', windowHistory))
 
 ipcMain.on('save-report', async () => {
@@ -4543,12 +4953,14 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
         }
         isWindowsUserIdle = true
         lightSensor.pause()
+        stopProStandRotationLoop()
       } else if(setting.data === 0) {
         // Active
         if(isWindowsUserIdle) {
           isWindowsUserIdle = false
           console.log("Displays have woken up.")
           lightSensor.resume()
+          syncProStandRotationLoop()
           if(monitorThreadStartDeferred) startMonitorThread();
           recentlyWokeUp = true
           handleMetricsChange("GUID_SESSION_USER_PRESENCE")
@@ -6157,12 +6569,28 @@ powerMonitor.on("resume", async () => {
     // sensors don't depend on it.
     await lightSensor.resume()
     resumeRecoveryInProgress = false
+    syncProStandRotationLoop()
     clearRecentlyWokeUpLater()
   }
 })
 
 function handleMetricsChange(type) {
   console.log(`Event: handleMetricsChange (${type})`);
+
+  // Revalidate cached tray-click anchor and reposition flyout immediately when
+  // display geometry/orientation changes (Muelle top bar & native Win11 taskbar).
+  try {
+    if (activePanelAnchorCursor) {
+      const displays = screen.getAllDisplays()
+      const stillInsideAny = displays.some(d => isPointInsideRect(activePanelAnchorCursor, d.bounds))
+      if (!stillInsideAny) {
+        activePanelAnchorCursor = null
+      }
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      repositionPanel(activePanelAnchorCursor)
+    }
+  } catch (e) { }
 
   if(resumeRecoveryInProgress) {
     console.log(`Resume recovery is already handling ${type}.`)
@@ -6205,6 +6633,7 @@ function handleMetricsChange(type) {
 
 powerMonitor.on("suspend", () => {
   console.log("Event: suspend")
+  stopProStandRotationLoop()
   if (hasActiveXdrBoost()) {
     requestSafeXdrReset(3000)
   }
@@ -6217,6 +6646,8 @@ powerMonitor.on("suspend", () => {
 })
 powerMonitor.on("lock-screen", () => {
   console.log("Event: lock-screen");
+  isScreenLocked = true
+  stopProStandRotationLoop()
   if (hasActiveXdrBoost()) {
     requestSafeXdrReset(7500)
     for (const key in monitors) {
@@ -6240,6 +6671,8 @@ powerMonitor.on("lock-screen", () => {
 })
 powerMonitor.on("unlock-screen", () => {
   console.log("Event: unlock-screen");
+  isScreenLocked = false
+  syncProStandRotationLoop()
   if (recentlyWokeUp) {
     if(resumeRecoveryInProgress) {
       console.log("Resume recovery is already handling unlock-screen.")

@@ -4,15 +4,16 @@ All notable changes in this fork relative to upstream `xanderfrangos/twinkle-tra
 
 ---
 
-## [1.18.0-beta2+pro-xdr] — 2026-12-13
+## [1.18.0-beta2+pro-xdr] — 2026-12-22
 
 ### Why
-Running an **Apple Pro Display XDR** (or **Apple Studio Display**) on Windows 11 with a modern desktop shell (**Native Windows 11** or **Muelle UI**) previously lacked native USB HID brightness for `PID 0x9243`, hardware Reference Mode switching, built-in dual ambient light sensor support, safe sustained HDR XDR brightness above Windows' `480-nit` cap, and reliable top-bar tray/theme sync. In addition, upstream's `v1.18.0-beta2` lockfile carried stale Electron `43.4.0` CVEs, enabled upstream GA4 telemetry by default, and pointed auto-updates at upstream releases (which would overwrite fork installs).
+Running an **Apple Pro Display XDR** (or **Apple Studio Display**) on Windows 11 with a modern desktop shell (**Native Windows 11** or **Muelle UI**) previously lacked native USB HID brightness for `PID 0x9243`, hardware Reference Mode switching, built-in dual ambient light sensor support, automatic landscape/portrait rotation via the built-in orientation sensor, safe sustained HDR XDR brightness above Windows' `480-nit` cap, and reliable top-bar tray/theme sync. In addition, upstream's `v1.18.0-beta2` lockfile carried stale Electron `43.4.0` CVEs, enabled upstream GA4 telemetry by default, and pointed auto-updates at upstream releases (which would overwrite fork installs).
 
 ### What Changed
 
 #### Apple Display & Pro Display XDR Capabilities
 - **Pro Display XDR (`PID 0x9243`) USB HID Brightness:** Dynamic HID report descriptor discovery (`Usage Page 0x0082 / Usage 0x0010`), per-device async mutex, preserved control report bytes, max brightness reporting, WinUSB missing-driver warning banner/toast, and 15-second automatic backoff on wedged USB HID endpoints.
+- **Pro Stand / VESA Auto-Rotation (`iface 3`, Usage `0x0020`/`0x008A`):** Strictly opt-in per-display automatic Windows orientation switching (`DMDO_DEFAULT` / `DMDO_90` / `DMDO_270` via `ChangeDisplaySettingsExW`, with `CDS_TEST` pre-validation and automatic width/height parity swap preserving resolution, refresh rate, and bit depth). Includes angular deadband hysteresis (`±20°` enter / `±35°` exit), `1.5 s` sustained-hold debounce (`≥ 2` confirming samples) with `3 s` post-switch cooldown, optional Portrait 90° ↔ 270° inversion, zero polling when disabled or asleep/locked, safe XDR Boost (`> 480 nits`) ramp-down + `3 s` USB settle window before mode changes, and immediate post-rotation panel/overlay repositioning on both Muelle UI and native Windows 11.
 - **Hardware Reference Modes / Presets:** Read and switch Apple Display hardware Reference Modes from **Display Features** or an in-panel flyout picker, with optional automatic Ambient Light Sensor pause when a luminance-locked Reference Mode is active.
 - **Dual Ambient Light Sensors (Front & Rear):** Native USB HID ALS reader supporting `Max` (default), `Front`, `Rear`, and `Average` modes, live lux/Kelvin telemetry in Settings, and automatic polling pause while displays sleep.
 - **Windows 11 HDR XDR Brightness (`> 480 nits`):**

@@ -12,6 +12,7 @@ Understanding what the Pro Display XDR exposes on Windows explains almost every 
 | :--- | :--- | :--- |
 | **Brightness control** | **USB HID** (`Studio Display`) + **HDR/XDR Boost** | Native USB HID backlight (`4–500 nits` in SDR), Windows HDR SDR white level (`80–480 nits`), and optional **XDR Brightness** (`750 nits` safe default, up to `1,000 nits` sustained in Windows HDR via `DwmpSDRToHDRBoost` with built-in hardware-safe bidirectional slew protection). |
 | **Reference Modes / Presets** | **USB HID** (Apple Display Presets) | Switch native Apple Reference Modes (e.g., *Apple Display (P3-1600 nits)*, *Photography (P3-D65)*, *HDTV Video*, *Design & Print*, *Internet & Web*) directly from Settings or the in-panel flyout picker, with optional auto-pause of Ambient Light Sensor in locked-luminance modes. |
+| **Pro Stand / VESA Auto-Rotation** | **USB HID** (`0x0020`/`0x008A`) | Strictly opt-in automatic Landscape ↔ Portrait orientation switching via Windows `ChangeDisplaySettingsEx` using the Pro Display XDR's internal orientation sensor (works with both Apple Pro Stand and VESA arms). Includes `1.5 s` sustained-hold debounce, hysteresis, optional `90° ↔ 270°` inversion, and safe XDR Boost ramp-down before rotating. |
 | **DDC/CI features** | **Not supported** | No VCP codes (Contrast, Volume, Inputs, or Hardware Power State `0xD6`). |
 | **Ambient Light Sensor** | **Dual USB HID (Front & Rear)** | Built-in front and rear lux/color-temp sensors read directly via the **Apple Display** light sensor integration. |
 | **Software Gamma Dimming** | **SDR only** | Supported for **Extend Minimum Brightness** in SDR mode; automatically disabled by Windows when **HDR** is active. |
@@ -32,6 +33,7 @@ Understanding what the Pro Display XDR exposes on Windows explains almost every 
 | **Monitor Settings** | SDR Replaces Primary Slider | **On** if you run Windows HDR full-time *(required so main slider, hotkeys, and Light Sensor drive HDR/XDR instead of the ignored USB slider)*; **Off** for SDR-only use |
 | **Monitor Settings** | XDR Brightness (Unlock > 480 nits) | **On** (`750 nits` safe default, configurable up to `1,000 nits`) if running Windows HDR and wanting sustained brightness past Windows' 480-nit cap |
 | **Display Features** | Reference Mode Flyout Picker | **On** if you switch between Apple Reference Modes from the tray panel |
+| **Display Features** | Pro Stand Auto-Rotation | **Off** *(opt-in — turn **On** if you rotate between Landscape and Portrait on a Pro Stand or VESA arm)* |
 | **DDC/CI Features** | Check Current Values | **Off** *(unless you have a second DDC/CI monitor)* |
 | **DDC/CI Features** | Power State Signal | **Power off (5)** *(default — ignored by Pro Display XDR)* |
 | **Hotkeys & Shortcuts** | Turn Off Displays action | **Software signal (default)** |
@@ -225,6 +227,7 @@ For anyone considering running a Pro Display XDR on Windows 11:
 | **Native HDR10 Peak Highlights (`1,600 nits`)** | Yes | **Yes** — native HDR10 games/video reach `1,600 nits` on low-APL highlights automatically |
 | **Sub-80-nit Dimming in HDR Mode** | Yes | Windows DWM clamps `DwmpSDRToHDRBoost` floor at `1.0×` (`80 nits`); switch to SDR for `4-nit` night floor |
 | **Reference Mode Switching** | Yes (native Apple TCON protocol) | **Yes** — native USB HID Reference Mode / Preset switching in Settings and the tray flyout picker (firmware updates still require a Mac) |
+| **Pro Stand / VESA Auto-Rotation** | Yes (built-in macOS sensor) | **Yes (opt-in)** — reads the Pro Display XDR's built-in USB HID orientation sensor (`iface 3`) and switches Windows orientation safely with debounce, hysteresis, and XDR protection |
 
 ---
 

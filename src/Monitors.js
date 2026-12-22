@@ -231,6 +231,12 @@ async function handleMonitorMessage(data) {
                 sensors,
                 requestId: data.requestId
             })
+        } else if (data.type === "readAppleOrientation") {
+            await handleReadAppleOrientation(data)
+        } else if (data.type === "prepareAppleOrientationChange") {
+            await handlePrepareAppleOrientationChange(data)
+        } else if (data.type === "finishAppleOrientationChange") {
+            handleFinishAppleOrientationChange(data)
         } else if (data.type === "setAppleReferenceMode") {
             await handleSetAppleReferenceMode(data)
         } else if (data.type === "refreshAppleReferenceModes") {
@@ -1088,6 +1094,8 @@ let lastAppleWinUsbMissingJson = "[]"
 let referenceModeSwitchPauseUntilMs = 0
 let referenceModeSwitchSettleTimer = null
 let referenceModeSwitchInProgress = false
+let orientationSwitchPauseUntilMs = 0
+let orientationSwitchInProgress = false
 const activeRefModeCatalogScans = new Set()
 const {
     APPLE_VENDOR_ID,
@@ -1097,10 +1105,14 @@ const {
     getFallbackAppleDisplays,
     getAppleDisplayAliasKey,
     readAppleAmbientLightSensors,
+    readAppleOrientationBySerial,
     readAppleReferenceModesBySerial,
     setAppleReferenceModeBySerial,
     clearCachedRefModeCatalog
 } = require("./apple-display-utils")
+const {
+    DEFAULT_POST_ROTATE_USB_SETTLE_MS
+} = require("./pro-stand-rotation")
 
 function emitAppleReferenceModeStatus(payload) {
     if (typeof process.send === "function") {
@@ -1109,6 +1121,101 @@ function emitAppleReferenceModeStatus(payload) {
             ...payload
         })
     }
+}
+
+async function handleReadAppleOrientation(data = {}) {
+    const requestId = data.requestId
+    if (appleStudioUnavailable || shouldPauseAppleUsbHid()) {
+        process.send({
+            type: "appleOrientation",
+            readings: [],
+            paused: true,
+            requestId
+        })
+        return
+    }
+
+    const requestedSerials = Array.isArray(data.serials) && data.serials.length > 0
+        ? new Set(data.serials.filter(Boolean))
+        : (data.serial ? new Set([data.serial]) : null)
+
+    const readings = []
+    for (const mon of Object.values(monitors || {})) {
+        if (!mon || mon.type !== "studio-display" || !mon.serial || !mon.orientationSupported) continue
+        if (requestedSerials && !requestedSerials.has(mon.serial)) continue
+        try {
+            const cachedDisplay = monitorsAppleStudio[mon.key]
+            const raw = typeof cachedDisplay?.getOrientation === "function"
+                ? await cachedDisplay.getOrientation()
+                : await readAppleOrientationBySerial(mon.serial)
+            if (raw && raw.supported) {
+                const reading = {
+                    monitorKey: mon.key,
+                    id: mon.id,
+                    serial: mon.serial,
+                    productId: raw.productId,
+                    interfaceNumber: raw.interfaceNumber,
+                    tiltX: raw.tiltX,
+                    tiltY: raw.tiltY,
+                    tiltZ: raw.tiltZ,
+                    rawHex: raw.rawHex,
+                    timestamp: Date.now()
+                }
+                mon.appleOrientation = {
+                    tiltX: raw.tiltX,
+                    tiltY: raw.tiltY,
+                    tiltZ: raw.tiltZ,
+                    interfaceNumber: raw.interfaceNumber,
+                    timestamp: reading.timestamp
+                }
+                readings.push(reading)
+            }
+        } catch (e) {
+            console.log(`handleReadAppleOrientation() failed for ${mon.key}`, e)
+        }
+    }
+
+    process.send({
+        type: "appleOrientation",
+        readings,
+        paused: false,
+        requestId
+    })
+}
+
+async function handlePrepareAppleOrientationChange(data = {}) {
+    const requestId = data.requestId
+    const settleMs = Number.isFinite(data.settleMs) ? Math.max(0, data.settleMs) : DEFAULT_POST_ROTATE_USB_SETTLE_MS
+    orientationSwitchInProgress = true
+    orientationSwitchPauseUntilMs = Date.now() + settleMs
+    let rampedXdr = false
+    try {
+        let needsXdrRamp = false
+        for (const state of xdrStateById.values()) {
+            if (state.currentNits > XDR_SDR_MAX_NITS || state.targetNits > XDR_SDR_MAX_NITS || state.isSlewing) {
+                needsXdrRamp = true
+                break
+            }
+        }
+        if (needsXdrRamp) {
+            rampedXdr = true
+            await resetAllXdrBoostSafe()
+        }
+    } catch (e) {
+        console.log("handlePrepareAppleOrientationChange() XDR ramp-down failed", e)
+    }
+    orientationSwitchPauseUntilMs = Date.now() + settleMs
+    process.send({
+        type: "appleOrientationChangePrepared",
+        rampedXdr,
+        requestId
+    })
+}
+
+function handleFinishAppleOrientationChange(data = {}) {
+    const settleMs = Number.isFinite(data.settleMs) ? Math.max(0, data.settleMs) : DEFAULT_POST_ROTATE_USB_SETTLE_MS
+    orientationSwitchInProgress = false
+    orientationSwitchPauseUntilMs = Date.now() + settleMs
 }
 
 function enumerateAppleReferenceModesBackground(monitorKey, serial, display = null, force = false) {
@@ -1276,7 +1383,9 @@ function preserveCachedStudioDisplays(targetMonitors) {
             brightnessRaw: cached.brightnessRaw,
             brightnessMax: cached.brightnessMax || 100,
             brightnessValues: cached.brightnessValues,
-            ...(cached.referenceModes ? { referenceModes: cached.referenceModes } : {})
+            ...(cached.referenceModes ? { referenceModes: cached.referenceModes } : {}),
+            ...(cached.orientationSupported ? { orientationSupported: true } : {}),
+            ...(cached.appleOrientation ? { appleOrientation: cached.appleOrientation } : {})
         })
     }
 }
@@ -1344,6 +1453,29 @@ getStudioDisplay = async (monitors) => {
                     console.log("getStudioDisplay(): failed to read Apple Reference Modes", refErr)
                 }
             }
+            let orientationSupported = Boolean(existingMonitor.orientationSupported)
+            let appleOrientation = existingMonitor.appleOrientation || null
+            if (productId === PRO_DISPLAY_XDR_PRODUCT_ID && typeof display.getOrientation === "function") {
+                if (!appleOrientation) {
+                    try {
+                        const initialOrient = await display.getOrientation()
+                        if (initialOrient?.supported) {
+                            orientationSupported = true
+                            appleOrientation = {
+                                tiltX: initialOrient.tiltX,
+                                tiltY: initialOrient.tiltY,
+                                tiltZ: initialOrient.tiltZ,
+                                interfaceNumber: initialOrient.interfaceNumber,
+                                timestamp: Date.now()
+                            }
+                        }
+                    } catch (orientErr) {
+                        console.log("getStudioDisplay(): failed to probe Apple orientation sensor", orientErr)
+                    }
+                } else {
+                    orientationSupported = true
+                }
+            }
             usedKeys.push(monitorKey)
             updateDisplay(monitors, monitorKey, {
                 name: existingMonitor.name || modelName || "Apple Studio Display",
@@ -1358,7 +1490,9 @@ getStudioDisplay = async (monitors) => {
                 brightnessValues: [brightness, 100],
                 min: 0,
                 max: 100,
-                ...(referenceModes ? { referenceModes } : {})
+                ...(referenceModes ? { referenceModes } : {}),
+                ...(orientationSupported ? { orientationSupported: true } : {}),
+                ...(appleOrientation ? { appleOrientation } : {})
             })
             displays[monitorKey] = display
             count++
@@ -2090,6 +2224,9 @@ function findMonitorById(id) {
 
 function shouldPauseAppleUsbHid(now = Date.now()) {
     if (referenceModeSwitchInProgress || (referenceModeSwitchPauseUntilMs > 0 && now < referenceModeSwitchPauseUntilMs)) {
+        return true
+    }
+    if (orientationSwitchInProgress || (orientationSwitchPauseUntilMs > 0 && now < orientationSwitchPauseUntilMs)) {
         return true
     }
     for (const state of xdrStateById.values()) {
