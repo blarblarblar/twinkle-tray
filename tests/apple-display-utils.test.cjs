@@ -19,10 +19,17 @@ const {
     rawBrightnessToPercent,
     buildBrightnessReport,
     parseBrightnessReport,
+    isValidBrightnessRange,
+    resolveEffectiveBrightnessProfile,
+    hasHidClassReportDescriptor,
     getHidReportDescriptorLength,
+    parseBrightnessHidDescriptor,
     hidDescriptorHasBrightnessUsage,
+    discoverAndClaimBrightnessInterface,
     getFallbackAppleDisplays,
     isWinUsbDriverMissingError,
+    isDeviceInTimeoutCooldown,
+    clearDeviceTimeoutCooldown,
     pruneStaleDeviceCaches,
     isProDisplayXDRAlias,
     isStudioDisplayAlias,
@@ -46,19 +53,58 @@ function buildHidClassExtra(reportDescriptorLength, extraSubDescriptors = []) {
 }
 
 // Realistic Apple Monitor / VESA Virtual Controls Brightness HID Report Descriptor
+// (includes 16-bit Duration Feature field at bytes 5-6 for a 7-byte report)
 const PRO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR = Buffer.from([
-    0x05, 0x80,             // Usage Page (Monitor / 0x0080)
-    0x09, 0x01,             // Usage (Monitor Control / 0x01)
-    0xa1, 0x01,             // Collection (Application)
-    0x85, 0x01,             //   Report ID (1)
-    0x05, 0x82,             //   Usage Page (VESA Virtual Controls / 0x0082)
-    0x09, 0x10,             //   Usage (Brightness / 0x10)
-    0x16, 0x90, 0x01,       //   Logical Minimum (400)
-    0x27, 0x50, 0xc3, 0x00, 0x00, // Logical Maximum (50000) - 4-byte short item!
-    0x75, 0x20,             //   Report Size (32)
-    0x95, 0x01,             //   Report Count (1)
-    0xb1, 0x02,             //   Feature (Data, Var, Abs)
-    0xc0                    // End Collection
+    0x05, 0x80,                   // Usage Page (Monitor / 0x0080)
+    0x09, 0x01,                   // Usage (Monitor Control / 0x01)
+    0xa1, 0x01,                   // Collection (Application)
+    0x85, 0x01,                   //   Report ID (1)
+    0x05, 0x82,                   //   Usage Page (VESA Virtual Controls / 0x0082)
+    0x09, 0x10,                   //   Usage (Brightness / 0x10)
+    0x16, 0x90, 0x01,             //   Logical Minimum (400)
+    0x27, 0x50, 0xc3, 0x00, 0x00, //   Logical Maximum (50000) - 4-byte short item!
+    0x75, 0x20,                   //   Report Size (32)
+    0x95, 0x01,                   //   Report Count (1)
+    0xb1, 0x02,                   //   Feature (Data, Var, Abs)
+    0x05, 0x0f,                   //   Usage Page (Physical Interface)
+    0x09, 0x50,                   //   Usage (Duration)
+    0x15, 0x00,                   //   Logical Minimum (0)
+    0x26, 0x20, 0x4e,             //   Logical Maximum (20000)
+    0x75, 0x10,                   //   Report Size (16)
+    0xb1, 0x42,                   //   Feature (Data, Var, Abs, Null)
+    0xc0                          // End Collection
+])
+
+// Real captured 79-byte Apple Pro Display XDR (0x9243) Interface 2 HID Report Descriptor
+// Includes 32-bit Brightness Feature (400..50000, Unit 0x010000E1, Unit Exponent -2),
+// 16-bit Duration Feature (bytes 5-6 -> total 7-byte report), and trailing Input item.
+const REAL_XDR_79_BYTE_BRIGHTNESS_DESCRIPTOR = Buffer.from(
+    '05800901a101850106820009101690012750c3000067e1000001550e75209501b142050f0950150026204e661001550d7510b14206820009101690012750c3000067e1000001550e752095018102c0',
+    'hex'
+)
+
+// Studio Display brightness descriptor (400..60000, Unit Exponent -2 -> 4..600 nits, 7-byte report)
+const STUDIO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR = Buffer.from([
+    0x05, 0x80,                   // Usage Page (Monitor)
+    0x09, 0x01,                   // Usage (Monitor Control)
+    0xa1, 0x01,                   // Collection (Application)
+    0x85, 0x01,                   //   Report ID (1)
+    0x06, 0x82, 0x00,             //   Usage Page (VESA Virtual Controls / 0x0082)
+    0x09, 0x10,                   //   Usage (Brightness / 0x10)
+    0x16, 0x90, 0x01,             //   Logical Minimum (400)
+    0x27, 0x60, 0xea, 0x00, 0x00, //   Logical Maximum (60000)
+    0x67, 0xe1, 0x00, 0x00, 0x01, //   Unit (0x010000E1)
+    0x55, 0x0e,                   //   Unit Exponent (-2)
+    0x75, 0x20,                   //   Report Size (32)
+    0x95, 0x01,                   //   Report Count (1)
+    0xb1, 0x42,                   //   Feature (Data, Var, Abs, Null)
+    0x05, 0x0f,                   //   Usage Page (Physical Interface)
+    0x09, 0x50,                   //   Usage (Duration)
+    0x15, 0x00,                   //   Logical Minimum (0)
+    0x26, 0x20, 0x4e,             //   Logical Maximum (20000)
+    0x75, 0x10,                   //   Report Size (16)
+    0xb1, 0x42,                   //   Feature (Data, Var, Abs, Null)
+    0xc0                          // End Collection
 ])
 
 const NON_BRIGHTNESS_HID_DESCRIPTOR = Buffer.from([
@@ -76,6 +122,7 @@ function createMockUsbDevice({
     serial = 'C021343007CJLC0AW',
     busNumber = 1,
     deviceAddress = 2,
+    reportId = 0x01,
     initialReport = Buffer.from([0x01, 0x70, 0x62, 0x00, 0x00, 0x5a, 0xa5]), // raw 25200 (50% on Pro Display XDR)
     interfaces = [],
     delayMs = 0,
@@ -177,16 +224,16 @@ function createMockUsbDevice({
                     return cb(null, desc.subarray(0, dataOrLength))
                 }
 
-                // HID GET_REPORT (Feature, Report ID 1)
-                if (bmRequestType === 0xa1 && bRequest === 0x01 && wValue === 0x0301) {
-                    calls.getReports.push({ wIndex, length: dataOrLength })
+                // HID GET_REPORT (Feature, configured reportId)
+                if (bmRequestType === 0xa1 && bRequest === 0x01 && wValue === (0x0300 | reportId)) {
+                    calls.getReports.push({ wIndex, length: dataOrLength, wValue })
                     return cb(null, Buffer.from(report))
                 }
 
-                // HID SET_REPORT (Feature, Report ID 1)
-                if (bmRequestType === 0x21 && bRequest === 0x09 && wValue === 0x0301) {
+                // HID SET_REPORT (Feature, configured reportId)
+                if (bmRequestType === 0x21 && bRequest === 0x09 && wValue === (0x0300 | reportId)) {
                     const written = Buffer.from(dataOrLength)
-                    calls.setReports.push({ wIndex, data: written })
+                    calls.setReports.push({ wIndex, data: written, wValue })
                     report = written
                     return cb(null, written.length)
                 }
@@ -767,4 +814,448 @@ test('WinUSB driver missing detection and Monitors.js warning IPC emit/clear cle
     assert.equal(ctx.ipcMessages.length, 2)
     assert.equal(ctx.ipcMessages[1].type, 'appleDisplayWinUsbStatus')
     assert.equal(ctx.ipcMessages[1].missing.length, 0)
+})
+
+test('parseBrightnessHidDescriptor extracts exact metadata from real 79-byte Pro Display XDR and Studio Display descriptors', () => {
+    assert.equal(REAL_XDR_79_BYTE_BRIGHTNESS_DESCRIPTOR.length, 79)
+    const xdrSpec = parseBrightnessHidDescriptor(REAL_XDR_79_BYTE_BRIGHTNESS_DESCRIPTOR)
+    assert.deepEqual(xdrSpec, {
+        reportId: 1,
+        reportLength: 7,
+        bitOffset: 8,
+        byteOffset: 1,
+        reportSize: 32,
+        minBrightness: 400,
+        maxBrightness: 50000,
+        unit: 0x010000e1,
+        unitExponent: -2,
+        minNits: 4,
+        maxNits: 500
+    })
+    assert.equal(hidDescriptorHasBrightnessUsage(REAL_XDR_79_BYTE_BRIGHTNESS_DESCRIPTOR), true)
+    assert.equal(isValidBrightnessRange(xdrSpec), true)
+
+    const studioSpec = parseBrightnessHidDescriptor(STUDIO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR)
+    assert.deepEqual(studioSpec, {
+        reportId: 1,
+        reportLength: 7,
+        bitOffset: 8,
+        byteOffset: 1,
+        reportSize: 32,
+        minBrightness: 400,
+        maxBrightness: 60000,
+        unit: 0x010000e1,
+        unitExponent: -2,
+        minNits: 4,
+        maxNits: 600
+    })
+    assert.equal(isValidBrightnessRange(studioSpec), true)
+
+    // Minimal descriptor without Unit Exponent still parses range and leaves nit metadata null
+    const noExpSpec = parseBrightnessHidDescriptor(PRO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR)
+    assert.equal(noExpSpec.minBrightness, 400)
+    assert.equal(noExpSpec.maxBrightness, 50000)
+    assert.equal(noExpSpec.unitExponent, null)
+    assert.equal(noExpSpec.minNits, null)
+    assert.equal(noExpSpec.maxNits, null)
+    assert.equal(noExpSpec.reportLength, 7)
+    assert.equal(noExpSpec.byteOffset, 1)
+    assert.equal(noExpSpec.reportSize, 32)
+
+    // 5-byte descriptor without trailing Duration field reports reportLength 5
+    const fiveByteSpec = parseBrightnessHidDescriptor(Buffer.from([
+        0x85, 0x01, 0x05, 0x82, 0x09, 0x10,
+        0x16, 0x90, 0x01, 0x27, 0x50, 0xc3, 0x00, 0x00,
+        0x75, 0x20, 0x95, 0x01, 0xb1, 0x02
+    ]))
+    assert.equal(fiveByteSpec.reportLength, 5)
+})
+
+test('parseBrightnessHidDescriptor handles synthetic future ranges, custom offsets/widths, Push/Pop, and Usage Min/Max', () => {
+    // Future 1000-nit SDR display: Report ID 2, 16-bit prefix padding, 32-bit brightness (400..100000, exp -2), 16-bit suffix
+    const futureDescriptor = Buffer.from([
+        0x05, 0x80,                   // Usage Page (Monitor)
+        0x09, 0x01,                   // Usage (Monitor Control)
+        0xa1, 0x01,                   // Collection (Application)
+        0x85, 0x02,                   //   Report ID (2)
+        0x75, 0x10,                   //   Report Size (16)
+        0x95, 0x01,                   //   Report Count (1)
+        0xb1, 0x03,                   //   Feature (Const, Var, Abs) -> bytes 1-2
+        0x06, 0x82, 0x00,             //   Usage Page (VESA Virtual Controls)
+        0x09, 0x10,                   //   Usage (Brightness)
+        0x16, 0x90, 0x01,             //   Logical Min (400)
+        0x27, 0xa0, 0x86, 0x01, 0x00, //   Logical Max (100000)
+        0x55, 0x0e,                   //   Unit Exponent (-2)
+        0x75, 0x20,                   //   Report Size (32)
+        0x95, 0x01,                   //   Report Count (1)
+        0xb1, 0x02,                   //   Feature (Data, Var, Abs) -> bytes 3-6
+        0x05, 0x0f,                   //   Usage Page (Physical Interface)
+        0x09, 0x50,                   //   Usage (Duration)
+        0x75, 0x10,                   //   Report Size (16)
+        0xb1, 0x02,                   //   Feature (Data, Var, Abs) -> bytes 7-8
+        0x85, 0x03,                   //   Different Report ID (3) must NOT inflate Report ID 2 length
+        0x75, 0x20,
+        0xb1, 0x02,
+        0xc0
+    ])
+    const futureSpec = parseBrightnessHidDescriptor(futureDescriptor)
+    assert.deepEqual(futureSpec, {
+        reportId: 2,
+        reportLength: 9,
+        bitOffset: 24,
+        byteOffset: 3,
+        reportSize: 32,
+        minBrightness: 400,
+        maxBrightness: 100000,
+        unit: null,
+        unitExponent: -2,
+        minNits: 4,
+        maxNits: 1000
+    })
+
+    const effective = resolveEffectiveBrightnessProfile(getAppleDisplayProfile(PRO_DISPLAY_XDR_PRODUCT_ID), futureSpec)
+    assert.equal(effective.minBrightness, 400)
+    assert.equal(effective.maxBrightness, 100000)
+    assert.equal(effective.reportId, 2)
+    assert.equal(effective.reportLength, 9)
+    assert.equal(effective.byteOffset, 3)
+    assert.equal(effective.reportSize, 32)
+    assert.equal(effective.minNits, 4)
+    assert.equal(effective.maxNits, 1000)
+    assert.equal(effective.dynamicRangeApplied, true)
+
+    // Encoding/decoding preserves surrounding prefix (0x12, 0x34) and suffix (0xab, 0xcd) bytes
+    const prior = Buffer.from([0x02, 0x12, 0x34, 0x00, 0x00, 0x00, 0x00, 0xab, 0xcd])
+    const encoded = buildBrightnessReport(50, effective, prior)
+    assert.equal(encoded.length, 9)
+    assert.equal(encoded[0], 0x02)
+    assert.equal(encoded[1], 0x12)
+    assert.equal(encoded[2], 0x34)
+    assert.equal(encoded.readUInt32LE(3), 50200)
+    assert.equal(encoded[7], 0xab)
+    assert.equal(encoded[8], 0xcd)
+    assert.equal(parseBrightnessReport(encoded, effective), 50)
+
+    // Push/Pop preserves Logical Min/Max & Unit Exponent; Usage Min/Max locates Brightness slot offset
+    const pushPopAndRangeDescriptor = Buffer.from([
+        0x06, 0x82, 0x00,       // Usage Page (0x0082)
+        0x15, 0x00,             // Logical Min (0)
+        0x26, 0xe8, 0x03,       // Logical Max (1000)
+        0x55, 0x00,             // Unit Exponent (0)
+        0x75, 0x10,             // Report Size (16)
+        0x95, 0x03,             // Report Count (3)
+        0xa4,                   // Push
+        0x05, 0x0c,             //   Usage Page (Consumer)
+        0x15, 0x05,             //   Logical Min (5)
+        0x25, 0x0a,             //   Logical Max (10)
+        0x55, 0x0d,             //   Unit Exponent (-3)
+        0x75, 0x08,             //   Report Size (8)
+        0xb4,                   // Pop
+        0x19, 0x0f,             // Usage Min (0x0F)
+        0x29, 0x11,             // Usage Max (0x11) -> 0x10 is index 1 (bitOffset 16, byteOffset 2)
+        0xb1, 0x02              // Feature (Data, Var, Abs), Report ID 0
+    ])
+    const rangeSpec = parseBrightnessHidDescriptor(pushPopAndRangeDescriptor)
+    assert.deepEqual(rangeSpec, {
+        reportId: 0,
+        reportLength: 6,
+        bitOffset: 16,
+        byteOffset: 2,
+        reportSize: 16,
+        minBrightness: 0,
+        maxBrightness: 1000,
+        unit: null,
+        unitExponent: 0,
+        minNits: 0,
+        maxNits: 1000
+    })
+
+    const rangeProfile = resolveEffectiveBrightnessProfile(getAppleDisplayProfile(PRO_DISPLAY_XDR_PRODUCT_ID), rangeSpec)
+    const rangePrior = Buffer.from([0x11, 0x22, 0x00, 0x00, 0x55, 0x66])
+    const rangeEncoded = buildBrightnessReport(25, rangeProfile, rangePrior)
+    assert.deepEqual(rangeEncoded, Buffer.from([0x11, 0x22, 0xfa, 0x00, 0x55, 0x66]))
+    assert.equal(parseBrightnessReport(rangeEncoded, rangeProfile), 25)
+})
+
+test('malformed, inverted, omitted, and overflowing descriptors fall back safely to static profile defaults', () => {
+    const baseProfile = getAppleDisplayProfile(PRO_DISPLAY_XDR_PRODUCT_ID)
+
+    // Non-brightness and Input-only descriptors return null
+    assert.equal(parseBrightnessHidDescriptor(NON_BRIGHTNESS_HID_DESCRIPTOR), null)
+    assert.equal(parseBrightnessHidDescriptor(Buffer.from([
+        0x06, 0x82, 0x00, 0x09, 0x10, 0x16, 0x90, 0x01, 0x27, 0x50, 0xc3, 0x00, 0x00, 0x75, 0x20, 0x95, 0x01, 0x81, 0x02
+    ])), null)
+    assert.equal(parseBrightnessHidDescriptor(null), null)
+    assert.equal(parseBrightnessHidDescriptor(Buffer.from([0x06, 0x82])), null)
+
+    // Inverted bounds (min > max)
+    const inverted = parseBrightnessHidDescriptor(Buffer.from([
+        0x85, 0x01, 0x06, 0x82, 0x00, 0x09, 0x10,
+        0x16, 0x00, 0x05, // Logical Min (1280)
+        0x26, 0x90, 0x01, // Logical Max (400)
+        0x55, 0x0e,
+        0x75, 0x20, 0x95, 0x01, 0xb1, 0x02
+    ]))
+    assert.equal(isValidBrightnessRange(inverted), false)
+    assert.equal(inverted.minNits, null)
+    assert.equal(inverted.maxNits, null)
+    const invertedFallback = resolveEffectiveBrightnessProfile(baseProfile, inverted)
+    assert.equal(invertedFallback.minBrightness, baseProfile.minBrightness)
+    assert.equal(invertedFallback.maxBrightness, baseProfile.maxBrightness)
+    assert.equal(invertedFallback.dynamicRangeApplied, false)
+    assert.equal(invertedFallback.minNits, null)
+    assert.equal(invertedFallback.maxNits, null)
+
+    // Equal bounds (min === max)
+    const equalBounds = parseBrightnessHidDescriptor(Buffer.from([
+        0x85, 0x01, 0x06, 0x82, 0x00, 0x09, 0x10,
+        0x16, 0x90, 0x01, 0x26, 0x90, 0x01,
+        0x75, 0x20, 0x95, 0x01, 0xb1, 0x02
+    ]))
+    assert.equal(isValidBrightnessRange(equalBounds), false)
+    assert.equal(resolveEffectiveBrightnessProfile(baseProfile, equalBounds).dynamicRangeApplied, false)
+
+    // Omitted Logical Min/Max
+    const missingBounds = parseBrightnessHidDescriptor(Buffer.from([
+        0x85, 0x01, 0x06, 0x82, 0x00, 0x09, 0x10,
+        0x75, 0x20, 0x95, 0x01, 0xb1, 0x02
+    ]))
+    assert.equal(missingBounds.minBrightness, null)
+    assert.equal(missingBounds.maxBrightness, null)
+    const missingFallback = resolveEffectiveBrightnessProfile(baseProfile, missingBounds)
+    assert.equal(missingFallback.minBrightness, 400)
+    assert.equal(missingFallback.maxBrightness, 50000)
+    assert.equal(missingFallback.dynamicRangeApplied, false)
+
+    // Overflow: maxBrightness 100000 exceeds 16-bit reportSize max (65535)
+    const overflow = parseBrightnessHidDescriptor(Buffer.from([
+        0x85, 0x01, 0x06, 0x82, 0x00, 0x09, 0x10,
+        0x16, 0x90, 0x01,
+        0x27, 0xa0, 0x86, 0x01, 0x00,
+        0x75, 0x10, 0x95, 0x01, 0xb1, 0x02
+    ]))
+    const overflowFallback = resolveEffectiveBrightnessProfile(baseProfile, overflow)
+    assert.equal(overflowFallback.minBrightness, baseProfile.minBrightness)
+    assert.equal(overflowFallback.maxBrightness, baseProfile.maxBrightness)
+    assert.equal(overflowFallback.reportId, baseProfile.reportId)
+    assert.equal(overflowFallback.reportLength, baseProfile.reportLength)
+    assert.equal(overflowFallback.byteOffset, 1)
+    assert.equal(overflowFallback.reportSize, 32)
+    assert.equal(overflowFallback.dynamicRangeApplied, false)
+})
+
+test('dynamic bounds are cached per device, pruned cleanly, applied on static 0x1118 interfaces, and exposed on Monitors.js', async () => {
+    // 1. Dynamic discovery returns brightnessSpec, applies 400..100000 range, caches across wrappers, and prunes cleanly
+    const futureXdrDescriptor = Buffer.from([
+        0x05, 0x80, 0x09, 0x01, 0xa1, 0x01,
+        0x85, 0x02,
+        0x06, 0x82, 0x00, 0x09, 0x10,
+        0x16, 0x90, 0x01,
+        0x27, 0xa0, 0x86, 0x01, 0x00, // 100000
+        0x55, 0x0e,                   // -2 -> 4..1000 nits
+        0x75, 0x20, 0x95, 0x01, 0xb1, 0x42,
+        0x05, 0x0f, 0x09, 0x50, 0x75, 0x10, 0xb1, 0x42,
+        0xc0
+    ])
+    const futureDev = createMockUsbDevice({
+        productId: PRO_DISPLAY_XDR_PRODUCT_ID,
+        serial: 'FUTURE-XDR-1',
+        busNumber: 9,
+        deviceAddress: 1,
+        reportId: 0x02,
+        initialReport: Buffer.from([0x02, 0x18, 0xc4, 0x00, 0x00, 0xde, 0xad]), // raw 50200 = 50%
+        interfaces: [
+            {
+                interfaceNumber: 2,
+                bInterfaceClass: USB_CLASS_HID,
+                extra: buildHidClassExtra(futureXdrDescriptor.length),
+                reportDescriptor: futureXdrDescriptor
+            }
+        ]
+    })
+
+    // Direct discoverAndClaimBrightnessInterface returns { iface, interfaceNumber, brightnessSpec }
+    futureDev.open()
+    const discovered = await discoverAndClaimBrightnessInterface(futureDev, PRO_DISPLAY_XDR_PRODUCT_ID, () => {})
+    assert.equal(discovered.interfaceNumber, 2)
+    assert.equal(discovered.brightnessSpec.maxBrightness, 100000)
+    assert.equal(discovered.brightnessSpec.maxNits, 1000)
+    await new Promise(r => discovered.iface.release(r))
+    futureDev.close()
+    assert.equal(futureDev._calls.descriptorProbes.length, 1)
+
+    // New wrapper for the same device reuses cached interface + dynamic bounds with 0 extra probes
+    const [futureDisplay] = getFallbackAppleDisplays([], { usb: { getDeviceList: () => [futureDev] }, log: () => {} })
+    assert.equal(await futureDisplay.getBrightness(), 50)
+    await futureDisplay.setBrightness(100)
+    assert.equal(futureDev._calls.descriptorProbes.length, 1)
+    assert.deepEqual(
+        futureDev._getCurrentReport(),
+        Buffer.from([0x02, 0xa0, 0x86, 0x01, 0x00, 0xde, 0xad])
+    )
+    assert.deepEqual(futureDisplay.getBrightnessRange(), {
+        minBrightness: 400,
+        maxBrightness: 100000,
+        reportId: 2,
+        reportLength: 7,
+        byteOffset: 1,
+        reportSize: 32,
+        unitExponent: -2,
+        minNits: 4,
+        maxNits: 1000,
+        source: 'hid-descriptor'
+    })
+
+    // Pruning evicts stale cache entry so a subsequent read re-probes once
+    pruneStaleDeviceCaches([])
+    assert.equal(futureDisplay.getBrightnessRange().maxBrightness, 100000) // already hydrated on instance
+    const [recreatedDisplay] = getFallbackAppleDisplays([], { usb: { getDeviceList: () => [futureDev] }, log: () => {} })
+    assert.equal(recreatedDisplay.getBrightnessRange().source, 'profile-default')
+    assert.equal(await recreatedDisplay.getBrightness(), 100)
+    assert.equal(futureDev._calls.descriptorProbes.length, 2)
+
+    // 2. Static-interface Studio Display 2026 (0x1118, iface 0x07) probes descriptor ONCE when HID class extra is present
+    assert.equal(hasHidClassReportDescriptor(Buffer.alloc(0)), false)
+    assert.equal(hasHidClassReportDescriptor(buildHidClassExtra(STUDIO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR.length)), true)
+
+    const studioDev = createMockUsbDevice({
+        productId: STUDIO_DISPLAY_2026_PRODUCT_ID,
+        serial: 'STUDIO-DYN-1',
+        busNumber: 9,
+        deviceAddress: 2,
+        initialReport: Buffer.from([0x01, 0xf8, 0x75, 0x00, 0x00, 0x12, 0x34]), // 30200 = 50%
+        interfaces: [
+            {
+                interfaceNumber: 0x01,
+                bInterfaceClass: USB_CLASS_HID,
+                extra: buildHidClassExtra(NON_BRIGHTNESS_HID_DESCRIPTOR.length),
+                reportDescriptor: NON_BRIGHTNESS_HID_DESCRIPTOR
+            },
+            {
+                interfaceNumber: 0x07,
+                bInterfaceClass: USB_CLASS_HID,
+                extra: buildHidClassExtra(STUDIO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR.length),
+                reportDescriptor: STUDIO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR
+            }
+        ]
+    })
+    const [studioDisplay] = getFallbackAppleDisplays([], { usb: { getDeviceList: () => [studioDev] }, log: () => {} })
+    assert.equal(await studioDisplay.getBrightness(), 50)
+    assert.equal(await studioDisplay.getBrightness(), 50)
+    const [studioDisplay2] = getFallbackAppleDisplays([], { usb: { getDeviceList: () => [studioDev] }, log: () => {} })
+    assert.equal(await studioDisplay2.getBrightness(), 50)
+    // Probed interface 0x07 exactly once (never scanned interface 0x01)
+    assert.deepEqual(studioDev._calls.descriptorProbes.map(p => p.wIndex), [0x07])
+    assert.equal(studioDisplay2.getBrightnessRange().minNits, 4)
+    assert.equal(studioDisplay2.getBrightnessRange().maxNits, 600)
+    assert.equal(studioDisplay2.getBrightnessRange().source, 'hid-descriptor')
+
+    // 3. Monitors.js surfaces parsed SDR nit metadata on appleBrightnessRange using real 79-byte XDR descriptor
+    const realXdrDev = createMockUsbDevice({
+        productId: PRO_DISPLAY_XDR_PRODUCT_ID,
+        serial: 'REAL-XDR-META',
+        busNumber: 9,
+        deviceAddress: 3,
+        initialReport: Buffer.from('01052a00000000', 'hex'), // raw 10757 -> 107.57 nits
+        interfaces: [
+            {
+                interfaceNumber: 2,
+                bInterfaceClass: USB_CLASS_HID,
+                extra: buildHidClassExtra(REAL_XDR_79_BYTE_BRIGHTNESS_DESCRIPTOR.length),
+                reportDescriptor: REAL_XDR_79_BYTE_BRIGHTNESS_DESCRIPTOR
+            }
+        ]
+    })
+    const ctx = loadMonitorsAppleFunctions({
+        sdctl: { getDisplays: () => [] },
+        usb: { getDeviceList: () => [realXdrDev] }
+    })
+    const monitors = {
+        '5&871A489&0&UID4353': {
+            id: '\\\\?\\DISPLAY#APPAE2D#5&871A489&0&UID4353',
+            key: '5&871A489&0&UID4353',
+            hwid: ['\\\\?\\DISPLAY', 'APPAE2D', '5&871A489&0&UID4353'],
+            name: 'Generic Monitor (ProDisplayXDR)',
+            type: 'none'
+        }
+    }
+    ctx.monitors = monitors
+    ctx.monitorsAppleStudio = await ctx.getStudioDisplay(monitors)
+    assert.deepEqual(monitors['5&871A489&0&UID4353'].appleBrightnessRange, {
+        minBrightness: 400,
+        maxBrightness: 50000,
+        reportId: 1,
+        reportLength: 7,
+        byteOffset: 1,
+        reportSize: 32,
+        unitExponent: -2,
+        minNits: 4,
+        maxNits: 500,
+        source: 'hid-descriptor'
+    })
+
+    // preserveCachedStudioDisplays keeps appleBrightnessRange across fast refreshes
+    const preserved = {
+        '5&871A489&0&UID4353': {
+            name: 'Generic Monitor (ProDisplayXDR)',
+            type: 'none'
+        }
+    }
+    ctx.preserveCachedStudioDisplays(preserved)
+    assert.deepEqual(
+        preserved['5&871A489&0&UID4353'].appleBrightnessRange,
+        monitors['5&871A489&0&UID4353'].appleBrightnessRange
+    )
+
+    // Verify readKnownBrightness & applyKnownBrightness forward appleBrightnessRange
+    const monitorsSource = fs.readFileSync(path.join(root, 'src/Monitors.js'), 'utf8')
+    assert.match(monitorsSource, /result\[monitor\.id\]\.appleBrightnessRange\s*=\s*monitor\.appleBrightnessRange/)
+    const electronSource = fs.readFileSync(path.join(root, 'src/electron.js'), 'utf8')
+    assert.match(electronSource, /"referenceModes",\s*"appleBrightnessRange"/)
+})
+
+test('static-interface descriptor probe respects timeout cooldown guard', async () => {
+    let probeCount = 0
+    const timeoutDev = createMockUsbDevice({
+        productId: STUDIO_DISPLAY_2026_PRODUCT_ID,
+        serial: 'STUDIO-TIMEOUT',
+        busNumber: 10,
+        deviceAddress: 1,
+        initialReport: Buffer.from([0x01, 0xf8, 0x75, 0x00, 0x00, 0x00, 0x00]),
+        interfaces: [
+            {
+                interfaceNumber: 0x07,
+                bInterfaceClass: USB_CLASS_HID,
+                extra: buildHidClassExtra(STUDIO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR.length),
+                reportDescriptor: STUDIO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR
+            }
+        ]
+    })
+    const origControlTransfer = timeoutDev.controlTransfer.bind(timeoutDev)
+    timeoutDev.controlTransfer = (bmRequestType, bRequest, wValue, wIndex, dataOrLength, cb) => {
+        if (bmRequestType === 0x81 && bRequest === 0x06 && wValue === 0x2200) {
+            probeCount++
+            if (probeCount === 1) {
+                return queueMicrotask(() => cb(Object.assign(new Error('LIBUSB_TRANSFER_TIMED_OUT'), { errno: 2 })))
+            }
+        }
+        return origControlTransfer(bmRequestType, bRequest, wValue, wIndex, dataOrLength, cb)
+    }
+
+    const [display] = getFallbackAppleDisplays([], { usb: { getDeviceList: () => [timeoutDev] }, log: () => {} })
+    assert.equal(await display.getBrightness(), 50)
+    assert.equal(isDeviceInTimeoutCooldown(timeoutDev), true)
+    assert.equal(probeCount, 1)
+    assert.equal(display.getBrightnessRange().source, 'profile-default')
+
+    // Subsequent call while in cooldown does NOT re-probe descriptor
+    assert.equal(await display.getBrightness(), 50)
+    assert.equal(probeCount, 1)
+
+    // Once cooldown clears, next call probes once and caches dynamic bounds
+    clearDeviceTimeoutCooldown(timeoutDev)
+    assert.equal(await display.getBrightness(), 50)
+    assert.equal(probeCount, 2)
+    assert.equal(display.getBrightnessRange().source, 'hid-descriptor')
+    assert.equal(display.getBrightnessRange().maxNits, 600)
 })

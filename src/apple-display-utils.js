@@ -102,6 +102,8 @@ const alsInterfaceCacheByKey = new Map()
 const alsInterfaceCacheByObject = new WeakMap()
 const orientationInterfaceCacheByKey = new Map()
 const orientationInterfaceCacheByObject = new WeakMap()
+const brightnessInterfaceCacheByKey = new Map()
+const brightnessInterfaceCacheByObject = new WeakMap()
 const refModeInterfaceCacheByKey = new Map()
 const refModeInterfaceCacheByObject = new WeakMap()
 const refModeCatalogBySerial = new Map()
@@ -135,6 +137,11 @@ function pruneStaleDeviceCaches(activeDevices = []) {
     for (const key of orientationInterfaceCacheByKey.keys()) {
         if (!activeKeys.has(key)) {
             orientationInterfaceCacheByKey.delete(key)
+        }
+    }
+    for (const key of brightnessInterfaceCacheByKey.keys()) {
+        if (!activeKeys.has(key)) {
+            brightnessInterfaceCacheByKey.delete(key)
         }
     }
     for (const key of refModeInterfaceCacheByKey.keys()) {
@@ -252,6 +259,26 @@ function clearCachedOrientationSpec(dev) {
     else orientationInterfaceCacheByObject.delete(dev)
 }
 
+function getCachedBrightnessSpec(dev) {
+    const key = getDeviceCacheKey(dev)
+    if (key) {
+        return brightnessInterfaceCacheByKey.has(key) ? brightnessInterfaceCacheByKey.get(key) : undefined
+    }
+    return brightnessInterfaceCacheByObject.has(dev) ? brightnessInterfaceCacheByObject.get(dev) : undefined
+}
+
+function setCachedBrightnessSpec(dev, entry) {
+    const key = getDeviceCacheKey(dev)
+    if (key) brightnessInterfaceCacheByKey.set(key, entry)
+    else brightnessInterfaceCacheByObject.set(dev, entry)
+}
+
+function clearCachedBrightnessSpec(dev) {
+    const key = getDeviceCacheKey(dev)
+    if (key) brightnessInterfaceCacheByKey.delete(key)
+    else brightnessInterfaceCacheByObject.delete(dev)
+}
+
 function getCachedRefModeSpec(dev) {
     const key = getDeviceCacheKey(dev)
     if (key) {
@@ -320,33 +347,119 @@ function rawBrightnessToPercent(raw, profile) {
     return Math.max(0, Math.min(100, percent))
 }
 
+function isValidBrightnessRange(spec) {
+    return Boolean(
+        spec &&
+        typeof spec.minBrightness === "number" &&
+        typeof spec.maxBrightness === "number" &&
+        Number.isFinite(spec.minBrightness) &&
+        Number.isFinite(spec.maxBrightness) &&
+        spec.minBrightness >= 0 &&
+        spec.maxBrightness > spec.minBrightness
+    )
+}
+
+function resolveEffectiveBrightnessProfile(profile, spec) {
+    const defaultReportId = profile.reportId ?? BRIGHTNESS_REPORT_ID
+    const defaultByteOffset = profile.byteOffset ?? (defaultReportId > 0 ? 1 : 0)
+    const defaultReportSize = profile.reportSize ?? 32
+
+    if (!spec || typeof spec !== "object") {
+        return {
+            ...profile,
+            reportId: defaultReportId,
+            reportLength: profile.reportLength || BRIGHTNESS_REPORT_LENGTH,
+            byteOffset: defaultByteOffset,
+            reportSize: defaultReportSize,
+            unitExponent: null,
+            minNits: null,
+            maxNits: null,
+            dynamicRangeApplied: false
+        }
+    }
+
+    const reportSize = spec.reportSize
+    const supportedWidth = reportSize === 8 || reportSize === 16 || reportSize === 32
+    const hasValidFormat = Boolean(
+        supportedWidth &&
+        typeof spec.reportId === "number" && Number.isInteger(spec.reportId) && spec.reportId >= 0 && spec.reportId <= 0xff &&
+        typeof spec.byteOffset === "number" && Number.isInteger(spec.byteOffset) && spec.byteOffset >= 0 &&
+        typeof spec.reportLength === "number" && Number.isInteger(spec.reportLength) && spec.reportLength >= spec.byteOffset + (reportSize / 8)
+    )
+
+    const effectiveReportSize = hasValidFormat ? reportSize : defaultReportSize
+    const maxRepresentable = effectiveReportSize === 32 ? 0xffffffff : (Math.pow(2, effectiveReportSize) - 1)
+    const hasValidRange = isValidBrightnessRange(spec)
+    const rangeConsistentWithWidth = !hasValidRange || spec.maxBrightness <= maxRepresentable
+    const rangeFitsWidth = hasValidRange && spec.maxBrightness <= maxRepresentable
+    const useDynamicFormat = hasValidFormat && rangeConsistentWithWidth && (rangeFitsWidth || profile.maxBrightness <= maxRepresentable)
+    const finalReportSize = useDynamicFormat ? reportSize : defaultReportSize
+
+    return {
+        ...profile,
+        minBrightness: rangeFitsWidth ? spec.minBrightness : profile.minBrightness,
+        maxBrightness: rangeFitsWidth ? spec.maxBrightness : profile.maxBrightness,
+        reportId: useDynamicFormat ? spec.reportId : defaultReportId,
+        reportLength: useDynamicFormat ? spec.reportLength : (profile.reportLength || BRIGHTNESS_REPORT_LENGTH),
+        byteOffset: useDynamicFormat ? spec.byteOffset : defaultByteOffset,
+        reportSize: finalReportSize,
+        unitExponent: typeof spec.unitExponent === "number" && Number.isFinite(spec.unitExponent) ? spec.unitExponent : null,
+        minNits: (rangeFitsWidth && typeof spec.minNits === "number" && Number.isFinite(spec.minNits)) ? spec.minNits : null,
+        maxNits: (rangeFitsWidth && typeof spec.maxNits === "number" && Number.isFinite(spec.maxNits)) ? spec.maxNits : null,
+        dynamicRangeApplied: Boolean(rangeFitsWidth)
+    }
+}
+
 function buildBrightnessReport(percent, profile, currentReport = null) {
     const reportLength = profile.reportLength || BRIGHTNESS_REPORT_LENGTH
     const reportId = profile.reportId ?? BRIGHTNESS_REPORT_ID
-    const bytes = Buffer.alloc(reportLength)
+    const reportSize = profile.reportSize ?? 32
+    const byteWidth = reportSize / 8
+    const byteOffset = profile.byteOffset ?? (reportId > 0 ? 1 : 0)
 
-    // Preserve trailing bytes (5-6) from the existing feature report so
-    // firmware-owned fields are not overwritten when updating brightness.
-    if (Buffer.isBuffer(currentReport) && currentReport.length > 5) {
-        const copyEnd = Math.min(reportLength, currentReport.length)
-        currentReport.copy(bytes, 5, 5, copyEnd)
+    if (!Number.isInteger(byteOffset) || byteOffset < 0 || (reportSize !== 8 && reportSize !== 16 && reportSize !== 32) || byteOffset + byteWidth > reportLength) {
+        throw new RangeError(`Invalid Apple display brightness report layout (offset=${byteOffset}, size=${reportSize}, length=${reportLength})`)
     }
 
-    bytes[0] = reportId
-    bytes.writeUInt32LE(percentToRawBrightness(percent, profile), 1)
+    const bytes = Buffer.alloc(reportLength)
+
+    // Preserve all firmware-owned bytes outside the brightness field (for example,
+    // trailing Duration bytes 5-6 on Apple 7-byte feature reports).
+    if (Buffer.isBuffer(currentReport) && currentReport.length > 0) {
+        const copyEnd = Math.min(reportLength, currentReport.length)
+        currentReport.copy(bytes, 0, 0, copyEnd)
+    }
+
+    if (reportId > 0) {
+        bytes[0] = reportId
+    }
+
+    const rawValue = percentToRawBrightness(percent, profile)
+    if (reportSize === 8) {
+        bytes.writeUInt8(rawValue, byteOffset)
+    } else if (reportSize === 16) {
+        bytes.writeUInt16LE(rawValue, byteOffset)
+    } else {
+        bytes.writeUInt32LE(rawValue, byteOffset)
+    }
     return bytes
 }
 
 function parseBrightnessReport(response, profile) {
-    if (!Buffer.isBuffer(response) || response.length < 5) {
+    const reportId = profile.reportId ?? BRIGHTNESS_REPORT_ID
+    const reportSize = profile.reportSize ?? 32
+    const byteOffset = profile.byteOffset ?? (reportId > 0 ? 1 : 0)
+    const bitOffset = byteOffset * 8
+    const minLength = Math.ceil((bitOffset + reportSize) / 8)
+    if (!Buffer.isBuffer(response) || response.length < minLength) {
         throw new Error(`Invalid Apple display brightness report (length ${response?.length ?? 0})`)
     }
-    return rawBrightnessToPercent(response.readUInt32LE(1), profile)
+    return rawBrightnessToPercent(readUnsignedBitsLE(response, bitOffset, reportSize), profile)
 }
 
-function getHidReportDescriptorLength(extra) {
+function findHidReportDescriptorLength(extra) {
     if (!Buffer.isBuffer(extra) || extra.length < 2) {
-        return DEFAULT_HID_REPORT_DESCRIPTOR_LENGTH
+        return null
     }
 
     let offset = 0
@@ -369,28 +482,81 @@ function getHidReportDescriptorLength(extra) {
         offset += bLength
     }
 
-    return DEFAULT_HID_REPORT_DESCRIPTOR_LENGTH
+    return null
 }
 
-function hidDescriptorHasBrightnessUsage(
+function hasHidClassReportDescriptor(extra) {
+    return findHidReportDescriptorLength(extra) !== null
+}
+
+function getHidReportDescriptorLength(extra) {
+    return findHidReportDescriptorLength(extra) ?? DEFAULT_HID_REPORT_DESCRIPTOR_LENGTH
+}
+
+function computeBrightnessNits(rawValue, unitExponent) {
+    if (!Number.isFinite(rawValue) || !Number.isFinite(unitExponent)) return null
+    const decimals = Math.max(0, Math.min(6, -unitExponent))
+    return roundTo(rawValue * Math.pow(10, unitExponent), decimals)
+}
+
+function scanBrightnessHidDescriptor(
     descriptor,
     targetUsagePage = HID_USAGE_PAGE_VESA_VIRTUAL_CONTROLS,
     targetUsage = HID_USAGE_BRIGHTNESS
 ) {
-    if (!Buffer.isBuffer(descriptor) || descriptor.length === 0) return false
+    if (!Buffer.isBuffer(descriptor) || descriptor.length === 0) {
+        return { hasUsage: false, spec: null }
+    }
 
     let offset = 0
     let usagePage = 0
-    const usagePageStack = []
+    let logicalMin = 0
+    let hasLogicalMin = false
+    let logicalMax = 0
+    let hasLogicalMax = false
+    let unit = 0
+    let hasUnit = false
+    let unitExponent = 0
+    let hasUnitExponent = false
+    let reportSize = 0
+    let reportId = 0
+    let reportCount = 0
+    const globalStack = []
+
+    let localUsages = []
     let usageMin = null
     let usageMax = null
     let usageMinPage = null
     let usageMaxPage = null
 
+    let hasUsage = false
+    let matchedSpec = null
+    const featureBitOffsets = new Map()
+
+    const clearLocals = () => {
+        localUsages = []
+        usageMin = null
+        usageMax = null
+        usageMinPage = null
+        usageMaxPage = null
+    }
+
     const rangeMatchesTarget = () => {
         if (usageMin === null || usageMax === null) return false
         const page = usageMinPage ?? usageMaxPage ?? usagePage
         return page === targetUsagePage && usageMin <= targetUsage && targetUsage <= usageMax
+    }
+
+    const resolveFieldUsage = (index) => {
+        if (localUsages.length > 0) {
+            return localUsages[Math.min(index, localUsages.length - 1)]
+        }
+        if (usageMin !== null && usageMax !== null) {
+            const page = usageMinPage ?? usageMaxPage ?? usagePage
+            const usage = Math.min(usageMin + index, usageMax)
+            return { page, usage }
+        }
+        return null
     }
 
     while (offset < descriptor.length) {
@@ -425,41 +591,144 @@ function hidDescriptorHasBrightnessUsage(
             // Global items
             if (tag === 0x00) {
                 usagePage = value
+            } else if (tag === 0x01) {
+                logicalMin = decodeHidSignedItemValue(value, dataSize)
+                hasLogicalMin = true
+            } else if (tag === 0x02) {
+                logicalMax = decodeHidSignedItemValue(value, dataSize)
+                hasLogicalMax = true
+            } else if (tag === 0x05) {
+                unitExponent = decodeHidUnitExponent(value)
+                hasUnitExponent = true
+            } else if (tag === 0x06) {
+                unit = value >>> 0
+                hasUnit = true
+            } else if (tag === 0x07) {
+                reportSize = value
+            } else if (tag === 0x08) {
+                reportId = value
+            } else if (tag === 0x09) {
+                reportCount = value
             } else if (tag === 0x0a) {
-                usagePageStack.push(usagePage)
-            } else if (tag === 0x0b && usagePageStack.length > 0) {
-                usagePage = usagePageStack.pop()
+                globalStack.push({
+                    usagePage,
+                    logicalMin,
+                    hasLogicalMin,
+                    logicalMax,
+                    hasLogicalMax,
+                    unit,
+                    hasUnit,
+                    unitExponent,
+                    hasUnitExponent,
+                    reportSize,
+                    reportId,
+                    reportCount
+                })
+            } else if (tag === 0x0b && globalStack.length > 0) {
+                const popped = globalStack.pop()
+                usagePage = popped.usagePage
+                logicalMin = popped.logicalMin
+                hasLogicalMin = popped.hasLogicalMin
+                logicalMax = popped.logicalMax
+                hasLogicalMax = popped.hasLogicalMax
+                unit = popped.unit
+                hasUnit = popped.hasUnit
+                unitExponent = popped.unitExponent
+                hasUnitExponent = popped.hasUnitExponent
+                reportSize = popped.reportSize
+                reportId = popped.reportId
+                reportCount = popped.reportCount
             }
         } else if (type === 2) {
             // Local items
             if (tag === 0x00) {
                 const itemPage = dataSize === 4 ? ((value >>> 16) & 0xffff) : usagePage
                 const itemUsage = dataSize === 4 ? (value & 0xffff) : value
+                localUsages.push({ page: itemPage, usage: itemUsage })
                 if (itemPage === targetUsagePage && itemUsage === targetUsage) {
-                    return true
+                    hasUsage = true
                 }
             } else if (tag === 0x01) {
                 usageMinPage = dataSize === 4 ? ((value >>> 16) & 0xffff) : usagePage
                 usageMin = dataSize === 4 ? (value & 0xffff) : value
-                if (rangeMatchesTarget()) return true
+                if (rangeMatchesTarget()) hasUsage = true
             } else if (tag === 0x02) {
                 usageMaxPage = dataSize === 4 ? ((value >>> 16) & 0xffff) : usagePage
                 usageMax = dataSize === 4 ? (value & 0xffff) : value
-                if (rangeMatchesTarget()) return true
+                if (rangeMatchesTarget()) hasUsage = true
             }
         } else if (type === 0) {
             // Main items consume and clear local state
-            if (rangeMatchesTarget()) return true
-            usageMin = null
-            usageMax = null
-            usageMinPage = null
-            usageMaxPage = null
+            if (rangeMatchesTarget()) hasUsage = true
+
+            if (tag === 0x0b) {
+                // Feature item: track total report bit length across all fields on this report ID.
+                const totalBits = reportSize * reportCount
+                const startBit = featureBitOffsets.has(reportId)
+                    ? featureBitOffsets.get(reportId)
+                    : (reportId > 0 ? 8 : 0)
+
+                const isData = (value & 0x01) === 0
+                if (isData && !matchedSpec && reportSize > 0 && reportCount > 0) {
+                    for (let i = 0; i < reportCount; i++) {
+                        const fieldUsage = resolveFieldUsage(i)
+                        if (fieldUsage && fieldUsage.page === targetUsagePage && fieldUsage.usage === targetUsage) {
+                            const bitOffset = startBit + (i * reportSize)
+                            const byteOffset = (bitOffset & 7) === 0 ? (bitOffset >> 3) : null
+                            const minBrightness = hasLogicalMin ? logicalMin : null
+                            const maxBrightness = hasLogicalMax ? logicalMax : null
+                            const validBounds = minBrightness !== null && maxBrightness !== null && minBrightness >= 0 && maxBrightness > minBrightness
+                            const exp = hasUnitExponent ? unitExponent : null
+
+                            matchedSpec = {
+                                reportId,
+                                reportLength: 0,
+                                bitOffset,
+                                byteOffset,
+                                reportSize,
+                                minBrightness,
+                                maxBrightness,
+                                unit: hasUnit ? unit : null,
+                                unitExponent: exp,
+                                minNits: (validBounds && exp !== null) ? computeBrightnessNits(minBrightness, exp) : null,
+                                maxNits: (validBounds && exp !== null) ? computeBrightnessNits(maxBrightness, exp) : null
+                            }
+                            break
+                        }
+                    }
+                }
+
+                featureBitOffsets.set(reportId, startBit + totalBits)
+            }
+
+            clearLocals()
         }
 
         offset += 1 + dataSize
     }
 
-    return false
+    if (matchedSpec) {
+        const totalBits = featureBitOffsets.get(matchedSpec.reportId) || (matchedSpec.bitOffset + matchedSpec.reportSize)
+        matchedSpec.reportLength = Math.ceil(totalBits / 8)
+    }
+
+    return { hasUsage, spec: matchedSpec }
+}
+
+function parseBrightnessHidDescriptor(
+    descriptor,
+    targetUsagePage = HID_USAGE_PAGE_VESA_VIRTUAL_CONTROLS,
+    targetUsage = HID_USAGE_BRIGHTNESS
+) {
+    return scanBrightnessHidDescriptor(descriptor, targetUsagePage, targetUsage).spec
+}
+
+function hidDescriptorHasBrightnessUsage(
+    descriptor,
+    targetUsagePage = HID_USAGE_PAGE_VESA_VIRTUAL_CONTROLS,
+    targetUsage = HID_USAGE_BRIGHTNESS
+) {
+    return scanBrightnessHidDescriptor(descriptor, targetUsagePage, targetUsage).hasUsage
 }
 
 function controlTransferAsync(dev, bmRequestType, bRequest, wValue, wIndex, dataOrLength) {
@@ -487,6 +756,31 @@ function releaseInterfaceAsync(iface) {
             else resolve()
         })
     })
+}
+
+async function probeBrightnessSpecOnClaimedInterface(dev, iface, interfaceNumber, log = console.log) {
+    if (isDeviceInTimeoutCooldown(dev)) {
+        return { brightnessSpec: null, timedOut: true }
+    }
+    try {
+        const reportDescLength = getHidReportDescriptorLength(iface?.descriptor?.extra)
+        const reportDesc = await controlTransferAsync(
+            dev,
+            0x81,
+            USB_REQUEST_GET_DESCRIPTOR,
+            (USB_DESCRIPTOR_TYPE_REPORT << 8),
+            interfaceNumber,
+            reportDescLength
+        )
+        return { brightnessSpec: parseBrightnessHidDescriptor(reportDesc), timedOut: false }
+    } catch (e) {
+        log(`Apple display brightness HID descriptor probe failed on interface ${interfaceNumber}`, e)
+        if (isLibusbTimeoutError(e)) {
+            markDeviceTimeoutCooldown(dev)
+            return { brightnessSpec: null, timedOut: true }
+        }
+        return { brightnessSpec: null, timedOut: false }
+    }
 }
 
 async function discoverAndClaimBrightnessInterface(dev, productId, log = console.log) {
@@ -523,10 +817,15 @@ async function discoverAndClaimBrightnessInterface(dev, productId, log = console
             )
             consecutiveTimeouts = 0
 
-            if (hidDescriptorHasBrightnessUsage(reportDesc)) {
+            const scanned = scanBrightnessHidDescriptor(reportDesc)
+            if (scanned.hasUsage) {
                 matched = true
                 clearDeviceTimeoutCooldown(dev)
-                return { iface: candidate, interfaceNumber: ifaceNumber }
+                setCachedBrightnessSpec(dev, {
+                    interfaceNumber: ifaceNumber,
+                    brightnessSpec: scanned.spec
+                })
+                return { iface: candidate, interfaceNumber: ifaceNumber, brightnessSpec: scanned.spec }
             }
         } catch (e) {
             log(`Fallback Apple display HID probe failed on interface ${ifaceNumber}`, e)
@@ -559,36 +858,79 @@ async function discoverAndClaimBrightnessInterface(dev, productId, log = console
 function createFallbackAppleDisplay(dev, profile, existingSerials = [], options = {}) {
     const log = options.log || console.log
     const runExclusive = options.mutex || getDeviceMutex(dev)
-    const reportId = profile.reportId ?? BRIGHTNESS_REPORT_ID
-    const reportLength = profile.reportLength || BRIGHTNESS_REPORT_LENGTH
-    const reportValue = HID_REPORT_TYPE_FEATURE | reportId
-    let cachedInterfaceNumber = typeof profile.brightnessInterface === "number"
-        ? profile.brightnessInterface
-        : null
+    let activeBrightnessSpec = null
+    let effectiveProfile = resolveEffectiveBrightnessProfile(profile, null)
+
+    const syncCachedBrightnessState = () => {
+        const cached = getCachedBrightnessSpec(dev)
+        if (cached !== undefined) {
+            activeBrightnessSpec = cached.brightnessSpec || null
+            effectiveProfile = resolveEffectiveBrightnessProfile(profile, activeBrightnessSpec)
+        }
+        return cached
+    }
+
+    syncCachedBrightnessState()
 
     async function withBrightnessInterface(callback) {
         return runExclusive(async () => {
             let opened = false
             let iface = null
-            let interfaceNumber = cachedInterfaceNumber
+            let claimed = false
+            let usedCachedInterface = false
 
             try {
                 dev.open()
                 opened = true
 
-                if (typeof interfaceNumber === "number") {
+                const cached = syncCachedBrightnessState()
+                let interfaceNumber = null
+
+                if (cached !== undefined) {
+                    interfaceNumber = cached.interfaceNumber
+                    usedCachedInterface = true
                     iface = dev.interface(interfaceNumber)
                     iface.claim()
+                    claimed = true
+                } else if (typeof profile.brightnessInterface === "number") {
+                    interfaceNumber = profile.brightnessInterface
+                    iface = dev.interface(interfaceNumber)
+                    iface.claim()
+                    claimed = true
+
+                    if (!isDeviceInTimeoutCooldown(dev) && hasHidClassReportDescriptor(iface.descriptor?.extra)) {
+                        const probed = await probeBrightnessSpecOnClaimedInterface(dev, iface, interfaceNumber, log)
+                        if (!probed.timedOut) {
+                            activeBrightnessSpec = probed.brightnessSpec
+                            effectiveProfile = resolveEffectiveBrightnessProfile(profile, activeBrightnessSpec)
+                            setCachedBrightnessSpec(dev, {
+                                interfaceNumber,
+                                brightnessSpec: activeBrightnessSpec
+                            })
+                        }
+                    } else if (!isDeviceInTimeoutCooldown(dev)) {
+                        setCachedBrightnessSpec(dev, {
+                            interfaceNumber,
+                            brightnessSpec: null
+                        })
+                    }
                 } else {
                     const discovered = await discoverAndClaimBrightnessInterface(dev, profile.productId, log)
                     iface = discovered.iface
+                    claimed = true
                     interfaceNumber = discovered.interfaceNumber
-                    cachedInterfaceNumber = interfaceNumber
+                    activeBrightnessSpec = discovered.brightnessSpec || null
+                    effectiveProfile = resolveEffectiveBrightnessProfile(profile, activeBrightnessSpec)
                 }
 
-                return await callback(dev, interfaceNumber)
+                return await callback(dev, interfaceNumber, effectiveProfile)
+            } catch (e) {
+                if (usedCachedInterface && !claimed) {
+                    clearCachedBrightnessSpec(dev)
+                }
+                throw e
             } finally {
-                if (iface) {
+                if (iface && claimed) {
                     try {
                         await releaseInterfaceAsync(iface)
                     } catch (e) {
@@ -618,6 +960,25 @@ function createFallbackAppleDisplay(dev, profile, existingSerials = [], options 
         getDefaultPnpId() {
             return profile.defaultPnpId
         },
+        getBrightnessSpec() {
+            syncCachedBrightnessState()
+            return activeBrightnessSpec ? { ...activeBrightnessSpec } : null
+        },
+        getBrightnessRange() {
+            syncCachedBrightnessState()
+            return {
+                minBrightness: effectiveProfile.minBrightness,
+                maxBrightness: effectiveProfile.maxBrightness,
+                reportId: effectiveProfile.reportId,
+                reportLength: effectiveProfile.reportLength,
+                byteOffset: effectiveProfile.byteOffset,
+                reportSize: effectiveProfile.reportSize,
+                unitExponent: effectiveProfile.unitExponent,
+                minNits: effectiveProfile.minNits,
+                maxNits: effectiveProfile.maxNits,
+                source: effectiveProfile.dynamicRangeApplied ? "hid-descriptor" : "profile-default"
+            }
+        },
         async getReferenceModes(readOptions = {}) {
             return readDeviceReferenceModes(dev, { ...options, ...readOptions })
         },
@@ -636,31 +997,34 @@ function createFallbackAppleDisplay(dev, profile, existingSerials = [], options 
             return existingSerials.indexOf(serial) >= 0 ? undefined : serial
         },
         async getBrightness() {
-            const response = await withBrightnessInterface((display, interfaceNumber) => {
-                return controlTransferAsync(
+            const result = await withBrightnessInterface(async (display, interfaceNumber, activeProfile) => {
+                const reportValue = HID_REPORT_TYPE_FEATURE | activeProfile.reportId
+                const response = await controlTransferAsync(
                     display,
                     0x80 | HID_REQUEST_TYPE_CLASS_INTERFACE,
                     HID_GET_REPORT,
                     reportValue,
                     interfaceNumber,
-                    reportLength
+                    activeProfile.reportLength
                 )
+                return parseBrightnessReport(response, activeProfile)
             })
-            return parseBrightnessReport(response, profile)
+            return result
         },
         async setBrightness(percent) {
             // Validate percent eagerly before claiming the USB device.
-            percentToRawBrightness(percent, profile)
-            await withBrightnessInterface(async (display, interfaceNumber) => {
+            percentToRawBrightness(percent, effectiveProfile)
+            await withBrightnessInterface(async (display, interfaceNumber, activeProfile) => {
+                const reportValue = HID_REPORT_TYPE_FEATURE | activeProfile.reportId
                 const currentReport = await controlTransferAsync(
                     display,
                     0x80 | HID_REQUEST_TYPE_CLASS_INTERFACE,
                     HID_GET_REPORT,
                     reportValue,
                     interfaceNumber,
-                    reportLength
+                    activeProfile.reportLength
                 )
-                const updatedReport = buildBrightnessReport(percent, profile, currentReport)
+                const updatedReport = buildBrightnessReport(percent, activeProfile, currentReport)
                 await controlTransferAsync(
                     display,
                     HID_REQUEST_TYPE_CLASS_INTERFACE,
@@ -2349,6 +2713,7 @@ async function setDeviceReferenceMode(dev, targetIndex, options = {}) {
     }
 
     // Clear cached interface specs since Pro Display XDR re-enumerates USB after switching modes.
+    clearCachedBrightnessSpec(dev)
     clearCachedRefModeSpec(dev)
     clearCachedAlsSpecs(dev)
     clearCachedOrientationSpec(dev)
@@ -2551,9 +2916,13 @@ module.exports = {
     isSupportedReferenceModeAppleDisplay,
     percentToRawBrightness,
     rawBrightnessToPercent,
+    isValidBrightnessRange,
+    resolveEffectiveBrightnessProfile,
     buildBrightnessReport,
     parseBrightnessReport,
+    hasHidClassReportDescriptor,
     getHidReportDescriptorLength,
+    parseBrightnessHidDescriptor,
     hidDescriptorHasBrightnessUsage,
     decodeHidUnitExponent,
     readUnsignedBitsLE,

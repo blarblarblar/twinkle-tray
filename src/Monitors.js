@@ -793,6 +793,9 @@ async function readKnownBrightness({ readDDC = true, includeFeatures = false } =
         if (monitor.referenceModes) {
             result[monitor.id].referenceModes = monitor.referenceModes
         }
+        if (monitor.appleBrightnessRange) {
+            result[monitor.id].appleBrightnessRange = monitor.appleBrightnessRange
+        }
         if (monitorsWithFeatures.has(monitor.id) && monitor.features) {
             result[monitor.id].features = monitor.features
         }
@@ -1384,6 +1387,7 @@ function preserveCachedStudioDisplays(targetMonitors) {
             brightnessMax: cached.brightnessMax || 100,
             brightnessValues: cached.brightnessValues,
             ...(cached.referenceModes ? { referenceModes: cached.referenceModes } : {}),
+            ...(cached.appleBrightnessRange ? { appleBrightnessRange: cached.appleBrightnessRange } : {}),
             ...(cached.orientationSupported ? { orientationSupported: true } : {}),
             ...(cached.appleOrientation ? { appleOrientation: cached.appleOrientation } : {})
         })
@@ -1425,6 +1429,9 @@ getStudioDisplay = async (monitors) => {
             const serial = entry.serial || await display.getSerialNumber()
             if (!serial) continue
             const brightness = await display.getBrightness()
+            const appleBrightnessRange = typeof display.getBrightnessRange === "function"
+                ? display.getBrightnessRange()
+                : (existingMonitor.appleBrightnessRange || null)
             const modelName = typeof display.getModelName === "function" ? display.getModelName() : "Apple Studio Display"
             const productId = typeof display.getProductId === "function" ? display.getProductId() : null
             const defaultPnpId = typeof display.getDefaultPnpId === "function"
@@ -1491,6 +1498,7 @@ getStudioDisplay = async (monitors) => {
                 min: 0,
                 max: 100,
                 ...(referenceModes ? { referenceModes } : {}),
+                ...(appleBrightnessRange ? { appleBrightnessRange } : {}),
                 ...(orientationSupported ? { orientationSupported: true } : {}),
                 ...(appleOrientation ? { appleOrientation } : {})
             })
