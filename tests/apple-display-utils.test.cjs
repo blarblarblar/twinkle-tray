@@ -70,6 +70,7 @@ const PRO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR = Buffer.from([
     0x09, 0x50,                   //   Usage (Duration)
     0x15, 0x00,                   //   Logical Minimum (0)
     0x26, 0x20, 0x4e,             //   Logical Maximum (20000)
+    0x55, 0x0d,                   //   Unit Exponent (-3 -> ms)
     0x75, 0x10,                   //   Report Size (16)
     0xb1, 0x42,                   //   Feature (Data, Var, Abs, Null)
     0xc0                          // End Collection
@@ -102,6 +103,7 @@ const STUDIO_DISPLAY_BRIGHTNESS_HID_DESCRIPTOR = Buffer.from([
     0x09, 0x50,                   //   Usage (Duration)
     0x15, 0x00,                   //   Logical Minimum (0)
     0x26, 0x20, 0x4e,             //   Logical Maximum (20000)
+    0x55, 0x0d,                   //   Unit Exponent (-3 -> ms)
     0x75, 0x10,                   //   Report Size (16)
     0xb1, 0x42,                   //   Feature (Data, Var, Abs, Null)
     0xc0                          // End Collection
@@ -830,7 +832,14 @@ test('parseBrightnessHidDescriptor extracts exact metadata from real 79-byte Pro
         unit: 0x010000e1,
         unitExponent: -2,
         minNits: 4,
-        maxNits: 500
+        maxNits: 500,
+        durationField: {
+            bitOffset: 40,
+            byteOffset: 5,
+            reportSize: 16,
+            minDurationMs: 0,
+            maxDurationMs: 20000
+        }
     })
     assert.equal(hidDescriptorHasBrightnessUsage(REAL_XDR_79_BYTE_BRIGHTNESS_DESCRIPTOR), true)
     assert.equal(isValidBrightnessRange(xdrSpec), true)
@@ -847,7 +856,14 @@ test('parseBrightnessHidDescriptor extracts exact metadata from real 79-byte Pro
         unit: 0x010000e1,
         unitExponent: -2,
         minNits: 4,
-        maxNits: 600
+        maxNits: 600,
+        durationField: {
+            bitOffset: 40,
+            byteOffset: 5,
+            reportSize: 16,
+            minDurationMs: 0,
+            maxDurationMs: 20000
+        }
     })
     assert.equal(isValidBrightnessRange(studioSpec), true)
 
@@ -891,6 +907,9 @@ test('parseBrightnessHidDescriptor handles synthetic future ranges, custom offse
         0xb1, 0x02,                   //   Feature (Data, Var, Abs) -> bytes 3-6
         0x05, 0x0f,                   //   Usage Page (Physical Interface)
         0x09, 0x50,                   //   Usage (Duration)
+        0x15, 0x00,                   //   Logical Min (0)
+        0x26, 0x20, 0x4e,             //   Logical Max (20000)
+        0x55, 0x0d,                   //   Unit Exponent (-3 -> ms)
         0x75, 0x10,                   //   Report Size (16)
         0xb1, 0x02,                   //   Feature (Data, Var, Abs) -> bytes 7-8
         0x85, 0x03,                   //   Different Report ID (3) must NOT inflate Report ID 2 length
@@ -910,7 +929,14 @@ test('parseBrightnessHidDescriptor handles synthetic future ranges, custom offse
         unit: null,
         unitExponent: -2,
         minNits: 4,
-        maxNits: 1000
+        maxNits: 1000,
+        durationField: {
+            bitOffset: 56,
+            byteOffset: 7,
+            reportSize: 16,
+            minDurationMs: 0,
+            maxDurationMs: 20000
+        }
     })
 
     const effective = resolveEffectiveBrightnessProfile(getAppleDisplayProfile(PRO_DISPLAY_XDR_PRODUCT_ID), futureSpec)

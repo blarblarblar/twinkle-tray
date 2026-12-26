@@ -7,6 +7,7 @@ const defaultSettings = {
     enabled: false,
     active: "fake",
     sensorPollingInterval: 10,
+    perceptualSmoothing: true,
     sensors: {
         yocto: {
             hubUrl: "user:password@localhost"
@@ -165,6 +166,17 @@ class LightSensor {
         }
     }
 
+    notifyManualBrightness(monitor, userLevel) {
+        if (!this.active || typeof this.active.recordManualBrightness !== 'function') {
+            return;
+        }
+        try {
+            this.active.recordManualBrightness(monitor, userLevel);
+        } catch (e) {
+            console.error(`Error recording manual brightness for ${this.active.name} sensor:`, e);
+        }
+    }
+
     /**
      * @param {{ enabled?: boolean; active: 'fake' | 'yocto' | 'windows'; sensors?: { yocto: { hubUrl: string; }; fake: { overriddenLux: number; }; windows: {}; }; monitorSettings?: {}; } | undefined} settings
      * @param {{}} monitors
@@ -213,6 +225,10 @@ class LightSensor {
             healed = true;
             // @ts-ignore
             settings.active = clone(defaultSettings.active);
+        }
+        if (settings.perceptualSmoothing === undefined) {
+            healed = true;
+            settings.perceptualSmoothing = clone(defaultSettings.perceptualSmoothing);
         }
         if (settings.sensors === undefined) {
             healed = true;

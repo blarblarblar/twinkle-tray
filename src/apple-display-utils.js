@@ -29,6 +29,9 @@ const HID_USAGE_PAGE_APPLE_SENSOR_VENDOR = 0xff15
 
 const HID_USAGE_PAGE_VESA_VIRTUAL_CONTROLS = 0x0082
 const HID_USAGE_BRIGHTNESS = 0x0010
+const HID_USAGE_PAGE_PHYSICAL_INTERFACE = 0x000f
+const HID_USAGE_DURATION = 0x0050
+const APPLE_SDR_PERCEPTUAL_GAMMA = 2.2
 
 const HID_USAGE_PAGE_APPLE_REFERENCE_MODES = 0xff20
 const HID_USAGE_APPLE_REF_COLLECTION = 0x0001
@@ -328,23 +331,30 @@ function isSupportedFallbackAppleDisplay(deviceDescriptor) {
     )
 }
 
-function percentToRawBrightness(percent, profile) {
+function percentToRawBrightness(percent, profile, options = {}) {
     const numeric = Number(percent)
     if (!Number.isFinite(numeric)) {
         throw new RangeError(`Expected finite brightness percent, received ${percent}`)
     }
     const clamped = Math.max(0, Math.min(100, numeric))
     const { minBrightness, maxBrightness } = profile
-    return Math.round(minBrightness + ((maxBrightness - minBrightness) * (clamped / 100)))
+    const fraction = clamped / 100
+    const curved = options?.perceptual
+        ? Math.pow(fraction, options.gamma || APPLE_SDR_PERCEPTUAL_GAMMA)
+        : fraction
+    return Math.round(minBrightness + ((maxBrightness - minBrightness) * curved))
 }
 
-function rawBrightnessToPercent(raw, profile) {
+function rawBrightnessToPercent(raw, profile, options = {}) {
     const numeric = Number(raw)
     if (!Number.isFinite(numeric)) return 0
     const { minBrightness, maxBrightness } = profile
     if (maxBrightness === minBrightness) return 0
-    const percent = ((numeric - minBrightness) / (maxBrightness - minBrightness)) * 100
-    return Math.max(0, Math.min(100, percent))
+    const linear = Math.max(0, Math.min(1, (numeric - minBrightness) / (maxBrightness - minBrightness)))
+    const curved = options?.perceptual
+        ? Math.pow(linear, 1 / (options.gamma || APPLE_SDR_PERCEPTUAL_GAMMA))
+        : linear
+    return Math.max(0, Math.min(100, curved * 100))
 }
 
 function isValidBrightnessRange(spec) {
@@ -394,6 +404,13 @@ function resolveEffectiveBrightnessProfile(profile, spec) {
     const rangeFitsWidth = hasValidRange && spec.maxBrightness <= maxRepresentable
     const useDynamicFormat = hasValidFormat && rangeConsistentWithWidth && (rangeFitsWidth || profile.maxBrightness <= maxRepresentable)
     const finalReportSize = useDynamicFormat ? reportSize : defaultReportSize
+    const durationField = (
+        useDynamicFormat &&
+        spec.durationField &&
+        Number.isInteger(spec.durationField.byteOffset) &&
+        spec.durationField.reportSize === 16 &&
+        spec.durationField.byteOffset + 2 <= spec.reportLength
+    ) ? { ...spec.durationField } : null
 
     return {
         ...profile,
@@ -406,11 +423,12 @@ function resolveEffectiveBrightnessProfile(profile, spec) {
         unitExponent: typeof spec.unitExponent === "number" && Number.isFinite(spec.unitExponent) ? spec.unitExponent : null,
         minNits: (rangeFitsWidth && typeof spec.minNits === "number" && Number.isFinite(spec.minNits)) ? spec.minNits : null,
         maxNits: (rangeFitsWidth && typeof spec.maxNits === "number" && Number.isFinite(spec.maxNits)) ? spec.maxNits : null,
+        durationField,
         dynamicRangeApplied: Boolean(rangeFitsWidth)
     }
 }
 
-function buildBrightnessReport(percent, profile, currentReport = null) {
+function buildBrightnessReport(percent, profile, currentReport = null, options = {}) {
     const reportLength = profile.reportLength || BRIGHTNESS_REPORT_LENGTH
     const reportId = profile.reportId ?? BRIGHTNESS_REPORT_ID
     const reportSize = profile.reportSize ?? 32
@@ -434,7 +452,7 @@ function buildBrightnessReport(percent, profile, currentReport = null) {
         bytes[0] = reportId
     }
 
-    const rawValue = percentToRawBrightness(percent, profile)
+    const rawValue = percentToRawBrightness(percent, profile, options)
     if (reportSize === 8) {
         bytes.writeUInt8(rawValue, byteOffset)
     } else if (reportSize === 16) {
@@ -442,10 +460,26 @@ function buildBrightnessReport(percent, profile, currentReport = null) {
     } else {
         bytes.writeUInt32LE(rawValue, byteOffset)
     }
+
+    // Optional hardware TCON transition duration (Usage Page 0x000F / Usage 0x0050, uint16LE ms)
+    if (
+        Number.isFinite(options?.durationMs) &&
+        options.durationMs >= 0 &&
+        profile.durationField &&
+        Number.isInteger(profile.durationField.byteOffset) &&
+        profile.durationField.reportSize === 16 &&
+        profile.durationField.byteOffset + 2 <= reportLength
+    ) {
+        const minDur = Number.isFinite(profile.durationField.minDurationMs) ? profile.durationField.minDurationMs : 0
+        const maxDur = Number.isFinite(profile.durationField.maxDurationMs) ? profile.durationField.maxDurationMs : 20000
+        const clampedMs = Math.round(Math.max(minDur, Math.min(maxDur, options.durationMs)))
+        bytes.writeUInt16LE(clampedMs, profile.durationField.byteOffset)
+    }
+
     return bytes
 }
 
-function parseBrightnessReport(response, profile) {
+function parseBrightnessReport(response, profile, options = {}) {
     const reportId = profile.reportId ?? BRIGHTNESS_REPORT_ID
     const reportSize = profile.reportSize ?? 32
     const byteOffset = profile.byteOffset ?? (reportId > 0 ? 1 : 0)
@@ -454,7 +488,7 @@ function parseBrightnessReport(response, profile) {
     if (!Buffer.isBuffer(response) || response.length < minLength) {
         throw new Error(`Invalid Apple display brightness report (length ${response?.length ?? 0})`)
     }
-    return rawBrightnessToPercent(readUnsignedBitsLE(response, bitOffset, reportSize), profile)
+    return rawBrightnessToPercent(readUnsignedBitsLE(response, bitOffset, reportSize), profile, options)
 }
 
 function findHidReportDescriptorLength(extra) {
@@ -532,6 +566,7 @@ function scanBrightnessHidDescriptor(
     let hasUsage = false
     let matchedSpec = null
     const featureBitOffsets = new Map()
+    const durationFieldsByReport = new Map()
 
     const clearLocals = () => {
         localUsages = []
@@ -669,12 +704,14 @@ function scanBrightnessHidDescriptor(
                     : (reportId > 0 ? 8 : 0)
 
                 const isData = (value & 0x01) === 0
-                if (isData && !matchedSpec && reportSize > 0 && reportCount > 0) {
+                if (isData && reportSize > 0 && reportCount > 0) {
                     for (let i = 0; i < reportCount; i++) {
                         const fieldUsage = resolveFieldUsage(i)
-                        if (fieldUsage && fieldUsage.page === targetUsagePage && fieldUsage.usage === targetUsage) {
-                            const bitOffset = startBit + (i * reportSize)
-                            const byteOffset = (bitOffset & 7) === 0 ? (bitOffset >> 3) : null
+                        if (!fieldUsage) continue
+                        const bitOffset = startBit + (i * reportSize)
+                        const byteOffset = (bitOffset & 7) === 0 ? (bitOffset >> 3) : null
+
+                        if (!matchedSpec && fieldUsage.page === targetUsagePage && fieldUsage.usage === targetUsage) {
                             const minBrightness = hasLogicalMin ? logicalMin : null
                             const maxBrightness = hasLogicalMax ? logicalMax : null
                             const validBounds = minBrightness !== null && maxBrightness !== null && minBrightness >= 0 && maxBrightness > minBrightness
@@ -693,7 +730,22 @@ function scanBrightnessHidDescriptor(
                                 minNits: (validBounds && exp !== null) ? computeBrightnessNits(minBrightness, exp) : null,
                                 maxNits: (validBounds && exp !== null) ? computeBrightnessNits(maxBrightness, exp) : null
                             }
-                            break
+                        } else if (
+                            !durationFieldsByReport.has(reportId) &&
+                            fieldUsage.page === HID_USAGE_PAGE_PHYSICAL_INTERFACE &&
+                            fieldUsage.usage === HID_USAGE_DURATION &&
+                            byteOffset !== null &&
+                            reportSize === 16
+                        ) {
+                            const exp = hasUnitExponent ? unitExponent : -3
+                            const msScale = Math.pow(10, exp + 3)
+                            durationFieldsByReport.set(reportId, {
+                                bitOffset,
+                                byteOffset,
+                                reportSize,
+                                minDurationMs: hasLogicalMin ? Math.max(0, Math.min(0xffff, Math.round(logicalMin * msScale))) : 0,
+                                maxDurationMs: hasLogicalMax ? Math.max(0, Math.min(0xffff, Math.round(logicalMax * msScale))) : 20000
+                            })
                         }
                     }
                 }
@@ -710,6 +762,10 @@ function scanBrightnessHidDescriptor(
     if (matchedSpec) {
         const totalBits = featureBitOffsets.get(matchedSpec.reportId) || (matchedSpec.bitOffset + matchedSpec.reportSize)
         matchedSpec.reportLength = Math.ceil(totalBits / 8)
+        const durField = durationFieldsByReport.get(matchedSpec.reportId)
+        if (durField) {
+            matchedSpec.durationField = durField
+        }
     }
 
     return { hasUsage, spec: matchedSpec }
@@ -996,7 +1052,7 @@ function createFallbackAppleDisplay(dev, profile, existingSerials = [], options 
             if (!serial) return undefined
             return existingSerials.indexOf(serial) >= 0 ? undefined : serial
         },
-        async getBrightness() {
+        async getBrightness(readOptions = {}) {
             const result = await withBrightnessInterface(async (display, interfaceNumber, activeProfile) => {
                 const reportValue = HID_REPORT_TYPE_FEATURE | activeProfile.reportId
                 const response = await controlTransferAsync(
@@ -1007,13 +1063,13 @@ function createFallbackAppleDisplay(dev, profile, existingSerials = [], options 
                     interfaceNumber,
                     activeProfile.reportLength
                 )
-                return parseBrightnessReport(response, activeProfile)
+                return parseBrightnessReport(response, activeProfile, readOptions)
             })
             return result
         },
-        async setBrightness(percent) {
+        async setBrightness(percent, writeOptions = {}) {
             // Validate percent eagerly before claiming the USB device.
-            percentToRawBrightness(percent, effectiveProfile)
+            percentToRawBrightness(percent, effectiveProfile, writeOptions)
             await withBrightnessInterface(async (display, interfaceNumber, activeProfile) => {
                 const reportValue = HID_REPORT_TYPE_FEATURE | activeProfile.reportId
                 const currentReport = await controlTransferAsync(
@@ -1024,7 +1080,7 @@ function createFallbackAppleDisplay(dev, profile, existingSerials = [], options 
                     interfaceNumber,
                     activeProfile.reportLength
                 )
-                const updatedReport = buildBrightnessReport(percent, activeProfile, currentReport)
+                const updatedReport = buildBrightnessReport(percent, activeProfile, currentReport, writeOptions)
                 await controlTransferAsync(
                     display,
                     HID_REQUEST_TYPE_CLASS_INTERFACE,
@@ -2879,6 +2935,9 @@ module.exports = {
     HID_USAGE_SENSOR_DATA_CHROMA_Y,
     HID_USAGE_PAGE_VESA_VIRTUAL_CONTROLS,
     HID_USAGE_BRIGHTNESS,
+    HID_USAGE_PAGE_PHYSICAL_INTERFACE,
+    HID_USAGE_DURATION,
+    APPLE_SDR_PERCEPTUAL_GAMMA,
     HID_USAGE_PAGE_APPLE_REFERENCE_MODES,
     HID_USAGE_APPLE_REF_COLLECTION,
     HID_USAGE_APPLE_REF_DEFAULT_INDEX,

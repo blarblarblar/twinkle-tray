@@ -50,6 +50,44 @@ export function LightSensorSettings({ T, renderToggle, monitors }) {
     );
   }, [lightSensorSettings, T]);
 
+  const renderPerceptualSmoothingToggle = useCallback(() => {
+    const isActive = lightSensorSettings.perceptualSmoothing !== false;
+    return (
+      <div className="inputToggle-generic" data-textside="right">
+        <input
+          onChange={(e) => {
+            window.sendSettings({
+              lightSensor: { ...lightSensorSettings, perceptualSmoothing: e.target.checked }
+            });
+          }}
+          checked={isActive}
+          data-checked={isActive}
+          type="checkbox"
+        />
+        <div className="text">{(isActive ? T.t("GENERIC_ON") : T.t("GENERIC_OFF"))}</div>
+      </div>
+    );
+  }, [lightSensorSettings, T]);
+
+  const renderPerceptualCurveToggle = useCallback(() => {
+    const isActive = window.settings?.perceptualBrightnessCurve !== false;
+    return (
+      <div className="inputToggle-generic" data-textside="right">
+        <input
+          onChange={(e) => {
+            window.sendSettings({
+              perceptualBrightnessCurve: e.target.checked
+            });
+          }}
+          checked={isActive}
+          data-checked={isActive}
+          type="checkbox"
+        />
+        <div className="text">{(isActive ? T.t("GENERIC_ON") : T.t("GENERIC_OFF"))}</div>
+      </div>
+    );
+  }, [T]);
+
   const minMaxChange = useCallback((monitor, type, value) => {
     const currentSettings = lightSensorSettings.monitorSettings || {};
     const monitorSettings = currentSettings[monitor.key] || { minLux: 5, maxLux: 250, enabled: true };
@@ -130,6 +168,16 @@ export function LightSensorSettings({ T, renderToggle, monitors }) {
               onChange={sensorIntervalChanged}
             />
           } />
+          <SettingsChild
+            title={T.t("SETTINGS_LIGHT_SENSOR_PERCEPTUAL_SMOOTHING_TITLE")}
+            description={T.t("SETTINGS_LIGHT_SENSOR_PERCEPTUAL_SMOOTHING_DESC")}
+            input={renderPerceptualSmoothingToggle()}
+          />
+          <SettingsChild
+            title={T.t("SETTINGS_LIGHT_SENSOR_PERCEPTUAL_CURVE_TITLE")}
+            description={T.t("SETTINGS_LIGHT_SENSOR_PERCEPTUAL_CURVE_DESC")}
+            input={renderPerceptualCurveToggle()}
+          />
         </SettingsOption>
 
         {!(lightSensorSettings.enabled) ? <></> : <>

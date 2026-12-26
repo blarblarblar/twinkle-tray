@@ -8,6 +8,7 @@ import { usesGammaSlider, isAdjustableDisplay } from "./utilts/monitor.util";
 const {
   XDR_SDR_MAX_NITS,
   XDR_SDR_BREAKPOINT_PERCENT,
+  isPerceptualCurveEnabled,
   getXdrMaxNitsForMonitor,
   isXdrEnabledForMonitor,
   sdrLevelToNits
@@ -401,7 +402,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
               const xdrOnMainSlider = xdrEnabled && Boolean(window.settings?.sdrAsMainSliderDisplays?.[monitor.key])
               const xdrMaxNits = getXdrMaxNitsForMonitor(monitor, window.settings)
               const liveSdrLevel = (xdrOnMainSlider ? monitor.brightness : monitor.sdrLevel)
-              const liveNits = Math.round(sdrLevelToNits(liveSdrLevel, xdrEnabled, xdrMaxNits))
+              const liveNits = Math.round(sdrLevelToNits(liveSdrLevel, xdrEnabled, xdrMaxNits, isPerceptualCurveEnabled(window.settings)))
               const xdrActive = xdrEnabled && liveNits > XDR_SDR_MAX_NITS
               const showXdrBadge = () => {
                 if (isSdrHardwareLocked) {
