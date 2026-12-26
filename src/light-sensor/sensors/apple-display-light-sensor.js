@@ -1,4 +1,8 @@
-const { getLightSensorBrightnessForMonitor } = require('../light-sensor.utilts');
+const {
+  getLightSensorBrightnessForMonitor,
+  getLightSensorMaxTargetForMonitor
+} = require('../light-sensor.utilts');
+const { PerceptualAlsController } = require('../perceptual-als');
 const { selectAmbientLightLux } = require('../../apple-display-utils');
 
 const VALID_SENSOR_MODES = ['max', 'front', 'rear', 'average'];
@@ -19,7 +23,9 @@ class AppleDisplayLightSensor {
     this.pollGeneration = 0;
     this.sensorsAvailable = [];
     this.currentLux = null;
+    this.filteredLux = null;
     this.lastAppliedByMonitor = new Map();
+    this.perceptualController = new PerceptualAlsController();
   }
 
   initialize(settings, monitors, sendToAllWindows, updateBrightnessThrottle) {
@@ -42,6 +48,41 @@ class AppleDisplayLightSensor {
     return VALID_SENSOR_MODES.includes(mode) ? mode : 'max';
   }
 
+  isPerceptualSmoothingEnabled() {
+    return this.settings?.perceptualSmoothing === true;
+  }
+
+  recordManualBrightness(monitor, userLevel) {
+    if (!monitor?.key || !this.settings?.enabled || !this.isPerceptualSmoothingEnabled()) return;
+    const monitorSetting = this.settings?.monitorSettings?.[monitor.key];
+    if (!monitorSetting?.enabled) return;
+
+    const effectiveLux = this.filteredLux !== null ? this.filteredLux : this.currentLux;
+    if (effectiveLux === null) return;
+
+    const appSettings = this.getAppSettings ? this.getAppSettings() : null;
+    const maxTarget = getLightSensorMaxTargetForMonitor(monitor, appSettings);
+    const numericLevel = Number(userLevel);
+    if (!Number.isFinite(numericLevel)) return;
+
+    // Above the ALS ceiling (e.g., manual XDR Boost > 60%), let existing XDR pause handle it
+    if (numericLevel > maxTarget) {
+      return;
+    }
+
+    const baseline = getLightSensorBrightnessForMonitor(
+      effectiveLux,
+      monitor,
+      monitorSetting,
+      appSettings,
+      { perceptual: true, continuous: true, ignoreXdrBoostPause: true }
+    );
+    if (baseline === null) return;
+
+    this.perceptualController.recordManualAdjustment(monitor.key, numericLevel, baseline, maxTarget);
+    this.lastAppliedByMonitor.set(monitor.key, Math.round(numericLevel));
+  }
+
   async reconnect() {
     this.paused = false;
     await this.disconnect();
@@ -57,6 +98,9 @@ class AppleDisplayLightSensor {
       this.interval = null;
     }
     this.isPolling = false;
+    this.perceptualController.reset();
+    this.filteredLux = null;
+    this.lastAppliedByMonitor.clear();
   }
 
   async resume() {
@@ -70,6 +114,8 @@ class AppleDisplayLightSensor {
   async changeSettings(settings) {
     this.settings = settings;
     this.lastAppliedByMonitor.clear();
+    this.perceptualController.reset();
+    this.filteredLux = null;
 
     const nextPollingSeconds = Math.max(1, Number(this.settings?.sensorPollingInterval) || 5);
     if (!this.interval || this.activePollingSeconds !== nextPollingSeconds) {
@@ -84,9 +130,13 @@ class AppleDisplayLightSensor {
       const lux = selectAmbientLightLux(this.sensorsAvailable, this.getSensorMode());
       if (typeof lux === 'number' && Number.isFinite(lux) && lux >= 0) {
         this.currentLux = lux;
-        this._applyBrightness();
+        this.filteredLux = this.isPerceptualSmoothingEnabled()
+          ? this.perceptualController.updateAmbientLux(lux)
+          : lux;
+        this._applyBrightness({ forceImmediate: true });
       } else {
         this.currentLux = null;
+        this.filteredLux = null;
       }
       this._sendStatus();
     } else {
@@ -117,7 +167,9 @@ class AppleDisplayLightSensor {
     this.isPolling = false;
     this.sensorsAvailable = [];
     this.currentLux = null;
+    this.filteredLux = null;
     this.lastAppliedByMonitor.clear();
+    this.perceptualController.reset();
     this._sendStatus();
     console.log('Apple Display Ambient Light Sensor: Stopped');
   }
@@ -132,16 +184,19 @@ class AppleDisplayLightSensor {
         sensorsAvailable: this.sensorsAvailable,
         sensorCount: this.sensorsAvailable.length,
         currentLux: this.currentLux,
-        sensorMode: this.getSensorMode()
+        filteredLux: this.filteredLux,
+        sensorMode: this.getSensorMode(),
+        perceptualSmoothing: this.isPerceptualSmoothingEnabled()
       });
     }
   }
 
-  async _pollSensors() {
+  async _pollSensors(nowMs = Date.now()) {
     if (this.isPolling) return;
     if (typeof this.readSensorsFn !== 'function') {
       this.sensorsAvailable = [];
       this.currentLux = null;
+      this.filteredLux = null;
       this._sendStatus();
       return;
     }
@@ -158,9 +213,13 @@ class AppleDisplayLightSensor {
 
       if (typeof lux === 'number' && Number.isFinite(lux) && lux >= 0) {
         this.currentLux = lux;
+        this.filteredLux = this.isPerceptualSmoothingEnabled()
+          ? this.perceptualController.updateAmbientLux(lux, nowMs)
+          : lux;
         this._applyBrightness();
       } else {
         this.currentLux = null;
+        this.filteredLux = null;
       }
 
       this._sendStatus();
@@ -169,6 +228,7 @@ class AppleDisplayLightSensor {
       console.error('Apple Display Ambient Light Sensor error:', error);
       this.sensorsAvailable = [];
       this.currentLux = null;
+      this.filteredLux = null;
       this._sendStatus();
     } finally {
       if (generation === this.pollGeneration) {
@@ -177,7 +237,7 @@ class AppleDisplayLightSensor {
     }
   }
 
-  _applyBrightness() {
+  _applyBrightness(options = {}) {
     if (
       this.currentLux === null ||
       !this.monitors ||
@@ -190,24 +250,49 @@ class AppleDisplayLightSensor {
 
     const appSettings = this.getAppSettings ? this.getAppSettings() : null;
     const monitorSettingsMap = this.settings.monitorSettings || {};
+    const perceptual = this.isPerceptualSmoothingEnabled();
+    const effectiveLux = perceptual && this.filteredLux !== null ? this.filteredLux : this.currentLux;
+
     for (const [key, monitor] of Object.entries(this.monitors)) {
       const monitorSetting = monitorSettingsMap[key];
       if (!monitorSetting?.enabled) {
         this.lastAppliedByMonitor.delete(key);
+        this.perceptualController.resetMonitor(key);
         continue;
       }
 
-      const brightness = getLightSensorBrightnessForMonitor(this.currentLux, monitor, monitorSetting, appSettings);
-      if (brightness === null) {
-        this.lastAppliedByMonitor.delete(key);
-        continue;
-      }
-      if (this.lastAppliedByMonitor.get(key) === brightness) {
-        continue;
-      }
+      if (perceptual) {
+        const baseline = getLightSensorBrightnessForMonitor(
+          effectiveLux,
+          monitor,
+          monitorSetting,
+          appSettings,
+          { perceptual: true, continuous: true }
+        );
+        if (baseline === null) {
+          this.lastAppliedByMonitor.delete(key);
+          continue;
+        }
+        const maxTarget = getLightSensorMaxTargetForMonitor(monitor, appSettings);
+        const committed = this.perceptualController.evaluateMonitorTarget(key, baseline, maxTarget, options);
+        if (committed === null || this.lastAppliedByMonitor.get(key) === committed) {
+          continue;
+        }
+        this.lastAppliedByMonitor.set(key, committed);
+        this.updateBrightnessThrottle(monitor.id, committed, true, false, "brightness", false, "als");
+      } else {
+        const brightness = getLightSensorBrightnessForMonitor(effectiveLux, monitor, monitorSetting, appSettings);
+        if (brightness === null) {
+          this.lastAppliedByMonitor.delete(key);
+          continue;
+        }
+        if (this.lastAppliedByMonitor.get(key) === brightness) {
+          continue;
+        }
 
-      this.lastAppliedByMonitor.set(key, brightness);
-      this.updateBrightnessThrottle(monitor.id, brightness, true, false);
+        this.lastAppliedByMonitor.set(key, brightness);
+        this.updateBrightnessThrottle(monitor.id, brightness, true, false, "brightness", false, "als");
+      }
     }
   }
 }

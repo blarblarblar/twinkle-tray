@@ -3,6 +3,7 @@ import Slider from "./Slider"
 const {
     XDR_SDR_MAX_NITS,
     XDR_SDR_BREAKPOINT_PERCENT,
+    isPerceptualCurveEnabled,
     getXdrMaxNitsForMonitor,
     isXdrEnabledForMonitor,
     sdrLevelToNits
@@ -20,7 +21,7 @@ export default function HDRSliders(props) {
 
     const xdrEnabled = isXdrEnabledForMonitor(monitor, window.settings)
     const xdrMaxNits = getXdrMaxNitsForMonitor(monitor, window.settings)
-    const currentNits = Math.round(sdrLevelToNits(sdrLevel, xdrEnabled, xdrMaxNits))
+    const currentNits = Math.round(sdrLevelToNits(sdrLevel, xdrEnabled, xdrMaxNits, isPerceptualCurveEnabled(window.settings)))
     const xdrActive = xdrEnabled && currentNits > XDR_SDR_MAX_NITS
 
     return (

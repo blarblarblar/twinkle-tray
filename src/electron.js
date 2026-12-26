@@ -111,6 +111,7 @@ const {
   XDR_SDR_MAX_NITS,
   XDR_SDR_BREAKPOINT_PERCENT,
   XDR_RECOMMENDED_MAX_NITS,
+  isPerceptualCurveEnabled,
   getXdrMaxNitsForMonitor,
   isXdrEnabledForMonitor,
   sdrLevelToNits,
@@ -1093,6 +1094,7 @@ const defaultSettings = {
   sdrAsMainSlider: false,
   xdrBrightnessDisplays: {},
   xdrBrightnessMaxNits: {},
+  perceptualBrightnessCurve: true,
   appleReferenceModeFlyout: {},
   pauseLightSensorInLockedReferenceMode: true,
   appleAutoRotateDisplays: {},
@@ -1612,7 +1614,9 @@ function processSettings(newSettings = {}, sendUpdate = true) {
     lastGammaOptIns = getGammaOptIns()
 
     if (newSettings.xdrBrightnessDisplays !== undefined
-      || newSettings.xdrBrightnessMaxNits !== undefined) {
+      || newSettings.xdrBrightnessMaxNits !== undefined
+      || newSettings.perceptualBrightnessCurve !== undefined) {
+      const perceptualCurve = isPerceptualCurveEnabled(settings)
       for (const key in monitors) {
         const monitor = monitors[key]
         if (!monitor || monitor.hdr !== "active" || !Number.isFinite(monitor.sdrNits)) continue
@@ -1620,7 +1624,7 @@ function processSettings(newSettings = {}, sendUpdate = true) {
         const maxNits = getXdrMaxNitsForMonitor(monitor, settings)
         const cappedNits = Math.min(xdrEnabled ? maxNits : XDR_SDR_MAX_NITS, monitor.sdrNits)
         monitor.sdrNits = cappedNits
-        monitor.sdrLevel = nitsToSdrLevel(cappedNits, xdrEnabled, maxNits)
+        monitor.sdrLevel = nitsToSdrLevel(cappedNits, xdrEnabled, maxNits, perceptualCurve)
         if (settings.sdrAsMainSliderDisplays?.[monitor.key]) {
           monitor.brightness = monitor.sdrLevel
         }
@@ -2012,7 +2016,7 @@ function applyProfile(profile = {}, useTransition = false, transitionSpeed = 1, 
             if (capXdrMode && isXdrEnabledForMonitor(monitor, settings) && Number.isFinite(targetSdrLevel)) {
               if (capXdrMode === "recommended") {
                 const maxNits = getXdrMaxNitsForMonitor(monitor, settings)
-                const safeLevel = nitsToSdrLevel(Math.min(maxNits, XDR_RECOMMENDED_MAX_NITS), true, maxNits)
+                const safeLevel = nitsToSdrLevel(Math.min(maxNits, XDR_RECOMMENDED_MAX_NITS), true, maxNits, isPerceptualCurveEnabled(settings))
                 targetSdrLevel = Math.min(targetSdrLevel, safeLevel)
               } else {
                 targetSdrLevel = Math.min(targetSdrLevel, XDR_SDR_BREAKPOINT_PERCENT)
@@ -2244,7 +2248,7 @@ async function doHotkey(hotkey, options = {}) {
                 const normalizedAdjust = minMax(value)
                 monitors[monitor.key].brightness = normalizedAdjust
                 sendToAllWindows('monitors-updated', monitors);
-                updateBrightnessThrottle(monitor.id, monitors[monitor.key].brightness, true, false)
+                updateBrightnessThrottle(monitor.id, monitors[monitor.key].brightness, true, false, "brightness", false, "hotkey")
                 pauseMonitorUpdates() // Stop incoming updates for a moment to prevent judder
 
                 // Break linked levels
@@ -2254,7 +2258,7 @@ async function doHotkey(hotkey, options = {}) {
                 }
                 showOverlay = true
               } else if(action.target === "sdr") {
-                updateBrightnessThrottle(monitor.id, parseInt(value), false, true, "sdr")
+                updateBrightnessThrottle(monitor.id, parseInt(value), false, true, "sdr", false, "hotkey")
               } else {
                 let vcpCode = action.target
                 if (action.target === "contrast") {
@@ -3266,7 +3270,7 @@ async function applyProStandDisplayRotation(monitor, targetOrientation, controll
           const xdrEnabled = isXdrEnabledForMonitor(mon, settings)
           const maxNits = getXdrMaxNitsForMonitor(mon, settings)
           mon.sdrNits = XDR_SDR_MAX_NITS
-          mon.sdrLevel = nitsToSdrLevel(XDR_SDR_MAX_NITS, xdrEnabled, maxNits)
+          mon.sdrLevel = nitsToSdrLevel(XDR_SDR_MAX_NITS, xdrEnabled, maxNits, isPerceptualCurveEnabled(settings))
           if (settings.sdrAsMainSliderDisplays?.[mon.key]) {
             mon.brightness = mon.sdrLevel
           }
@@ -3978,7 +3982,7 @@ function flushGammaBrightness() {
 // latest update waiting to be written, and the timer that will write it.
 const brightnessThrottleTargets = new Map()
 // raw: a feature value already in the display's own units with Min/Max applied
-function updateBrightnessThrottle(id, level, useCap = true, sendUpdate = true, vcp = "brightness", raw = false) {
+function updateBrightnessThrottle(id, level, useCap = true, sendUpdate = true, vcp = "brightness", raw = false, source = "manual") {
   // A monitor can receive its brightness update and several linked feature
   // updates at once. Keep each VCP target separate so one linked feature does
   // not replace another feature (or the brightness update) in the queue.
@@ -3998,7 +4002,7 @@ function updateBrightnessThrottle(id, level, useCap = true, sendUpdate = true, v
   const now = Date.now()
   if (!state.timeout && now >= state.lastTime + settings.updateInterval) {
     state.lastTime = now
-    updateBrightness(id, level, useCap, vcp, true, raw)
+    updateBrightness(id, level, useCap, vcp, true, raw, source)
     if (sendUpdate) sendToAllWindows('monitors-updated', monitors);
     return true
   }
@@ -4007,7 +4011,7 @@ function updateBrightnessThrottle(id, level, useCap = true, sendUpdate = true, v
   recordMonitorWrite(id, vcpKey)
 
   // Keep only the latest level, but still notify windows if any skipped update asked to
-  state.pending = { id, level, useCap, vcp, raw, sendUpdate: (sendUpdate || state.pending?.sendUpdate) }
+  state.pending = { id, level, useCap, vcp, raw, source, sendUpdate: (sendUpdate || state.pending?.sendUpdate) }
   if (!state.timeout) {
     // Each target has its own timer, so it's never written sooner than
     // updateInterval after its own last write
@@ -4023,7 +4027,7 @@ function flushBrightnessThrottle(state) {
   if (!update) return
   state.lastTime = Date.now()
   try {
-    updateBrightness(update.id, update.level, update.useCap, update.vcp, true, update.raw)
+    updateBrightness(update.id, update.level, update.useCap, update.vcp, true, update.raw, update.source)
   } catch (e) {
     console.error(e)
   }
@@ -4067,7 +4071,7 @@ function applyLinkedFeatures(monitor, newLevel, useCap = true) {
   }
 }
 
-function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness", clearTransition = true, raw = false) {
+function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness", clearTransition = true, raw = false, source = "manual") {
   if(isWindowsUserIdle) return false; // Skip if displays are off
   // NaN reaches the worker as null, which the VCP path writes as 0
   if (!Number.isFinite(parseFloat(newLevel))) {
@@ -4167,16 +4171,25 @@ function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness
       else extendedMinimumPinned.delete(monitor.id)
     }
 
+    const transition = source === "als"
+      ? "als"
+      : (source === "hotkey" ? "manual" : "instant")
+
+    if (source !== "als" && (vcp === "brightness" || vcp === "sdr") && typeof lightSensor?.notifyManualBrightness === "function") {
+      lightSensor.notifyManualBrightness(monitor, level)
+    }
+
     if (vcp === "sdr") {
       monitorsThread.send({
         type: "sdr",
         brightness: level,
-        id: monitor.id
+        id: monitor.id,
+        transition
       })
       monitor.sdrLevel = level
       const xdrEnabled = isXdrEnabledForMonitor(monitor, settings)
       const xdrMaxNits = getXdrMaxNitsForMonitor(monitor, settings)
-      monitor.sdrNits = Math.round(sdrLevelToNits(level, xdrEnabled, xdrMaxNits))
+      monitor.sdrNits = Math.round(sdrLevelToNits(level, xdrEnabled, xdrMaxNits, isPerceptualCurveEnabled(settings)))
       if(settings.sdrAsMainSliderDisplays?.[monitor.key]) {
         monitor.brightness = level
         monitor.brightnessRaw = normalized
@@ -4256,7 +4269,8 @@ function updateBrightness(index, newLevel, useCap = true, vcpValue = "brightness
         monitorsThread.send({
           type: "brightness",
           brightness: normalized * ((monitor.brightnessMax || 100) / 100),
-          id: monitor.id
+          id: monitor.id,
+          transition
         })
       }
     } else if (monitor.type === "software") {
@@ -4553,7 +4567,7 @@ ipcMain.on('request-colors', () => {
 
 ipcMain.on('update-brightness', function (event, data) {
   setRecentlyInteracted(true)
-  updateBrightness(data.index, data.level)
+  updateBrightness(data.index, data.level, true, "brightness", true, false, "slider")
 
   // If overlay is visible, keep it open
   if (hotkeyOverlayTimeout) {
@@ -4665,7 +4679,7 @@ ipcMain.on('set-vcp', (e, values) => {
 })
 ipcMain.on('set-sdr-brightness', (e, values) => {
   setRecentlyInteracted(true)
-  updateBrightnessThrottle(values.monitor, values.value, false, true, "sdr")
+  updateBrightnessThrottle(values.monitor, values.value, false, true, "sdr", false, "slider")
 })
 ipcMain.on('set-gamma-brightness', (e, values) => {
   setRecentlyInteracted(true)
@@ -6656,7 +6670,7 @@ powerMonitor.on("lock-screen", () => {
         const xdrEnabled = isXdrEnabledForMonitor(mon, settings)
         const maxNits = getXdrMaxNitsForMonitor(mon, settings)
         mon.sdrNits = XDR_SDR_MAX_NITS
-        mon.sdrLevel = nitsToSdrLevel(XDR_SDR_MAX_NITS, xdrEnabled, maxNits)
+        mon.sdrLevel = nitsToSdrLevel(XDR_SDR_MAX_NITS, xdrEnabled, maxNits, isPerceptualCurveEnabled(settings))
         if (settings.sdrAsMainSliderDisplays?.[mon.key]) {
           mon.brightness = mon.sdrLevel
         }
