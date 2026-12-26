@@ -66,6 +66,9 @@ class LightSensor {
      *
      */
     async changeSettings(newSettings) {
+        if (this._starting) {
+            return;
+        }
         // Handle undefined or empty settings
         if (!newSettings || !newSettings.active) {
             console.warn("Light sensor changeSettings called with invalid newSettings");
@@ -185,9 +188,16 @@ class LightSensor {
      * @param {(newSettings?: {}, processAfter?: boolean, sendUpdate?: boolean) => void} writeSettings
      */
     async start(settings, monitors, sendToAllWindows, updateBrightnessThrottle, writeSettings, getAppSettings = null) {
-        settings = this._healSettings(settings, writeSettings);
         if (typeof getAppSettings === 'function') {
             this.setAppSettingsGetter(getAppSettings);
+        }
+        // Suppress re-entrant changeSettings() triggered synchronously when _healSettings()
+        // persists newly added defaults via writeSettings(), avoiding a double connect().
+        this._starting = true;
+        try {
+            settings = this._healSettings(settings, writeSettings);
+        } finally {
+            this._starting = false;
         }
         for (const sensor of Object.values(this.sensors)) {
             sensor.initialize(settings, monitors, sendToAllWindows, updateBrightnessThrottle);

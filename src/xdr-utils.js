@@ -16,18 +16,18 @@ const XDR_DEFAULT_MAX_NITS = XDR_RECOMMENDED_MAX_NITS
 const XDR_SDR_BREAKPOINT_PERCENT = 60
 
 // Empirically verified on Apple Pro Display XDR (Windows 11, Light & Dark Mode):
-//   - Fast drops >= -233 nits/s and rapid upward bursts (+400 nits/s via rotary knob)
-//     can trigger a Pro Display XDR TCON/USB surprise removal (Kernel-PnP Event 1010).
-//   - Controlled ramps (+232 nits/s up, -50..-150 nits/s down) passed 7/7 trials
-//     (including 60s 1000-nit soaks in Light & Dark Mode).
-//   - +150 nits/s up and -100 nits/s down enforce a wide bidirectional safety margin
-//     regardless of how fast a slider or keyboard rotary knob is spun.
-const XDR_SAFE_DOWN_SLEW_NITS_PER_SEC = 100
-const XDR_UP_SLEW_NITS_PER_SEC = 150
+//   - Fast drops >= -233 nits/s, rapid upward bursts (+400 nits/s via rotary knob),
+//     and rapid multi-reversal scrubbing in bright Light Mode can trigger a
+//     Pro Display XDR TCON/USB surprise removal (Kernel-PnP Event 1010).
+//   - Conservative bidirectional rates (+90 nits/s up, -65 nits/s down) with a
+//     400 ms direction-reversal hold enforce a wide safety margin even under rapid
+//     back-and-forth hotkey/knob oscillation on bright full-screen Light Mode content.
+const XDR_SAFE_DOWN_SLEW_NITS_PER_SEC = 65
+const XDR_UP_SLEW_NITS_PER_SEC = 90
 const XDR_SLEW_TICK_MS = 33
-// Brief hold when reversing direction while > 480 nits so rapidly scrubbing a slider
-// back and forth cannot oscillate the Pro Display XDR backlight power rail.
-const XDR_REVERSAL_HOLD_MS = 180
+// Hold when reversing direction while > 480 nits so rapidly scrubbing a slider
+// or hotkeys back and forth cannot oscillate the Pro Display XDR backlight power rail.
+const XDR_REVERSAL_HOLD_MS = 400
 // Guard window after XDR activity during which Apple USB HID polling (ALS / brightness)
 // is paused so USB control transfers never collide with high-power backlight transitions.
 const XDR_USB_SETTLE_MS = 2500

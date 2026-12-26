@@ -147,7 +147,12 @@ class AppleDisplayLightSensor {
   async connect() {
     if (this.paused) return;
     console.log('Apple Display Ambient Light Sensor: Starting...');
+    if (this.interval) {
+      clearInterval(this.interval);
+      this.interval = null;
+    }
     this.pollGeneration++;
+    this.isPolling = false;
     const pollingSeconds = Math.max(1, Number(this.settings?.sensorPollingInterval) || 5);
     this.activePollingSeconds = pollingSeconds;
     this._pollSensors();

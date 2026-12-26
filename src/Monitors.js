@@ -2382,7 +2382,8 @@ function stepXdrSlew(id) {
         } else {
             const finalSdrNits = Math.round(Math.max(XDR_MIN_NITS, Math.min(XDR_SDR_MAX_NITS, nextNits)))
             const quantized = quantizeWindowsSdrNits(finalSdrNits)
-            if (quantized !== state.osSdrNits || done) {
+            const exitingXdrBoost = state.currentNits > XDR_SDR_MAX_NITS
+            if (exitingXdrBoost || quantized !== state.osSdrNits || done) {
                 hdr.setSDRBrightness(id, finalSdrNits)
                 state.osSdrNits = quantized
             }

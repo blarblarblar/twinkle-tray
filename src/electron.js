@@ -6629,9 +6629,9 @@ function handleMetricsChange(type) {
     // This prevents overwriting brightness that was manually set before shutdown
     if (!settings.disableAutoApply && !hasRecentlyInteracted) {
       if (isStartupGracePeriod) {
-        setKnownBrightness(true, false, 1, "recommended"); // useCurrentMonitors = true, never auto-push > 750 nits
+        setKnownBrightness(true, false, 1, "sdr"); // useCurrentMonitors = true, cap XDR to safe 480 nits
       } else {
-        setKnownBrightness(false, false, 1, "recommended"); // preserve <= 750 nits, never auto-re-push > 750 nits
+        setKnownBrightness(false, false, 1, "sdr"); // cap XDR to safe 480 nits on display metrics/reconnect recovery
       }
     }
     handleBackgroundUpdate(true) // Apply Time Of Day Adjustments

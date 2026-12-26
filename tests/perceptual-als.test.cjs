@@ -275,6 +275,21 @@ test('Monitors.js eases 80..480 nit HDR transitions smoothly without blocking Ap
     context.setXdrTargetNits('MON1', 600, context.monitors.K1, 'manual')
     assert.equal(context.shouldPauseAppleUsbHid(), true)
 
+    // Exiting XDR Boost (>480 -> 356 nits) MUST call hdr.setSDRBrightness(480) on the 480-nit boundary tick
+    // even when osSdrNits is already 480 so DwmpSDRToHDRBoost hands cleanly back to DWM SDR.
+    const xdrState = context.xdrStateById.get('MON1')
+    xdrState.currentNits = 481
+    xdrState.targetNits = 356
+    xdrState.osSdrNits = 480
+    xdrState.sdrSlewRateNitsPerSec = 200
+    xdrState.reversalHoldUntilMs = 0
+    xdrState.lastTickMs = Date.now() - 50
+    sdrCalls.length = 0
+    context.stepXdrSlew('MON1')
+    assert.equal(xdrState.currentNits, 480)
+    assert.equal(sdrCalls.length, 1)
+    assert.equal(sdrCalls[0].nits, 480)
+
     // Instant transition below 480 commits immediately without starting slew
     context.xdrStateById.clear()
     context.monitors.K1.sdrNits = 160
@@ -282,6 +297,53 @@ test('Monitors.js eases 80..480 nit HDR transitions smoothly without blocking Ap
     context.setXdrTargetNits('MON1', 260, context.monitors.K1, 'instant')
     assert.equal(context.xdrStateById.get('MON1').isSlewing, false)
     assert.equal(sdrCalls.at(-1).nits, 260)
+})
+
+test('LightSensor.start prevents re-entrant double-connect during _healSettings and connect() never wedges isPolling', async () => {
+    const ls = new LightSensor()
+    const statuses = []
+    let readCount = 0
+    ls.setAppleAmbientLightReader(async () => {
+        readCount++
+        await new Promise(r => setTimeout(r, 10))
+        return [{ id: 'front', modelName: 'Apple Pro Display XDR', position: 'front', lux: 120 }]
+    })
+
+    // Simulate electron.js writeSettings() synchronously invoking lightSensor.changeSettings()
+    const legacySettings = {
+        enabled: true,
+        active: 'apple',
+        sensorPollingInterval: 60,
+        sensors: { yocto: { hubUrl: '' }, fake: { overriddenLux: 50 }, windows: {}, apple: { sensorMode: 'max' } },
+        monitorSettings: { XDR: { enabled: true, minLux: 5, maxLux: 250 } }
+    }
+    const writeSettings = (patch) => {
+        if (patch?.lightSensor) {
+            ls.changeSettings(patch.lightSensor)
+        }
+    }
+
+    await ls.start(
+        legacySettings,
+        { XDR: { id: 'MON1', key: 'XDR', type: 'studio-display' } },
+        (ch, payload) => { if (ch === 'light-sensor--apple') statuses.push(payload) },
+        () => {},
+        writeSettings,
+        () => ({})
+    )
+    await new Promise(r => setTimeout(r, 25))
+    assert.equal(readCount, 1, 'Expected single initial poll, not re-entrant double connect')
+    assert.equal(ls.sensors.apple.isPolling, false, 'isPolling must reset cleanly after poll')
+    assert.equal(statuses.at(-1).sensorCount, 1)
+
+    // Calling connect() twice back-to-back while a poll is in flight must never wedge isPolling
+    await ls.sensors.apple.connect()
+    await ls.sensors.apple.connect()
+    await new Promise(r => setTimeout(r, 25))
+    assert.equal(ls.sensors.apple.isPolling, false)
+    assert.equal(ls.sensors.apple.sensorsAvailable.length, 1)
+
+    await ls.sensors.apple.disconnect()
 })
 
 test('en.json includes perceptual ALS and brightness curve localization strings', () => {
