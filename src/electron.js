@@ -3696,7 +3696,7 @@ function applyKnownBrightness(knownBrightness, readStartedAt) {
     if (!known) continue
     const reading = Object.assign({}, monitor, known)
     settleBrightnessReading(reading, monitor, readStartedAt)
-    for (const field of ["brightness", "brightnessRaw", "brightnessMax", "gammaBrightness", "sdrLevel", "sdrNits", "hdr", "hdrMaxLuminance", "hdrMaxFullFrameLuminance", "xdrBoostSupported", "referenceModes"]) {
+    for (const field of ["brightness", "brightnessRaw", "brightnessMax", "gammaBrightness", "sdrLevel", "sdrNits", "hdr", "hdrMaxLuminance", "hdrMaxFullFrameLuminance", "xdrBoostSupported", "referenceModes", "appleBrightnessRange"]) {
       if (reading[field] !== undefined) monitor[field] = reading[field]
     }
     // Feature values, when the read included them
